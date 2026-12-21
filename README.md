@@ -31,6 +31,8 @@ npm run build:pages
 
 브라우저 점검은 서버 실행 후 Chromium 또는 Edge가 설치된 환경에서 `node test/ui-smoke.js`로 실행합니다. 필요하면 `BROWSER_PATH`와 `TEST_URL`을 지정하세요. `SHOT_DIR`을 지정하면 화면을 저장합니다.
 
+별도 테스트 데이터 디렉터리로 운영 서버를 실행한 뒤 `node test/live-ui-smoke.js`로 가입, 초대, 연결, 제안 수락을 점검할 수 있습니다. 이 검사는 로컬 서버에 테스트 계정을 만듭니다.
+
 ## Pages 배포
 
 이 저장소를 GitHub의 `main` 브랜치에 올리면 `.github/workflows/pages.yml`이 테스트 후 `public`을 배포합니다. 저장소 설정의 Pages에서 GitHub Actions를 게시 소스로 선택합니다. 배포 주소는 Actions의 `github-pages` 환경에서 확인합니다. [GitHub 공식 안내](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
