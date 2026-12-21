@@ -3,12 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "description": "매장과 납품업체의 입고 일정 조율",
-  "engines": { "node": ">=22.13.0" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "start": "node server.js",
     "test": "node --test test/*.test.js",
-    "build:pages": "node --check public/domain.js && node --check public/app.js && node --check public/demo.js"
+    "build:pages": "node --check public/domain.js && node --check public/app.js && node --check public/demo.js && node --check public/zip-guard.js"
   },
-  "dependencies": { "exceljs": "^4.4.0" },
-  "devDependencies": { "playwright-core": "^1.54.0" }
+  "devDependencies": {
+    "playwright-core": "^1.54.0"
+  }
 }

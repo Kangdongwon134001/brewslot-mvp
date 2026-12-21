@@ -37,7 +37,12 @@ if (!executablePath) throw new Error('Set BROWSER_PATH to an installed Chromium 
   await page.locator('[data-action="nav"][data-page="settings"]').click();
   await page.getByRole('heading', { name: '매장 설정' }).first().waitFor();
   await page.locator('[data-action="nav"][data-page="list"]').click();
+  const downloaded = page.waitForEvent('download');
   await page.locator('[data-action="template"]').click();
+  const file = await downloaded;
+  await page.locator('#import-file').setInputFiles({ name: 'template.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: fs.readFileSync(await file.path()) });
+  await page.getByRole('heading', { name: '가져오기 확인' }).waitFor();
+  await page.locator('[data-action="confirm-import"]').click();
   await page.locator('[data-action="add"]').first().click();
   await page.locator('form[data-form="add"]').waitFor();
   await page.locator('[data-action="close"]').click();

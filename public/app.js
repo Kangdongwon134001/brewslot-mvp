@@ -464,7 +464,7 @@
   async function template() {
     const o = selectedStore();
     if (!o) return;
-    const start = Math.max(o.open, 480), end = Math.min(o.close, start + 90);
+    const start = o.open, end = Math.min(o.close, start + 90);
     const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('납품');
     ws.addRow(importHeaders);
     ws.addRow(['예시 공급사', '예시 품목', o.categories[0].name, date, D.time(start), D.time(end), o.categories[0].duration, D.time(start), 0]);
@@ -500,7 +500,8 @@
     if (!file || file.size > 3000000) throw new Error('3MB 이하의 CSV 또는 XLSX 파일을 선택하세요.');
     let rows;
     if (/\.xlsx$/i.test(file.name)) {
-      const wb = new ExcelJS.Workbook(); await wb.xlsx.load(await file.arrayBuffer());
+      const bytes = await file.arrayBuffer(); BrewZip.validate(bytes);
+      const wb = new ExcelJS.Workbook(); await wb.xlsx.load(bytes);
       const ws = wb.worksheets[0]; if (!ws) throw new Error('워크시트가 없습니다.');
       if (ws.rowCount > 41) throw new Error('최대 40행까지 가져올 수 있습니다.');
       rows = []; ws.eachRow(r => rows.push(r.values.slice(1)));
