@@ -3,16 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f2f4f2">
+  <meta name="theme-color" content="#192923">
   <meta name="description" content="매장과 납품업체가 입고 시간과 검수 자원을 함께 조율하는 브루슬롯입니다.">
   <title>브루슬롯 | 입고 일정</title>
   <link rel="icon" type="image/svg+xml" href="./assets/mark.svg">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./assets/icon-192.png">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./workspace.css">
   <script defer src="./vendor/exceljs.min.js"></script>
   <script defer src="./zip-guard.js"></script>
+  <script defer src="./holiday-data.js"></script>
   <script defer src="./domain.js"></script>
   <script defer src="./demo.js"></script>
   <script defer src="./app.js"></script>
+  <script defer src="./pwa.js"></script>
 </head>
 <body>
   <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -39,18 +44,36 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 9a8 8 0 1 0 0 7M20 3v6h-6"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 1c0 2-3 2-3 5m0 3v.1"/></symbol>
   </svg>
-  <header class="topbar">
-    <div class="top-inner">
+  <div class="app-frame">
+    <aside class="sidebar" aria-label="브루슬롯 작업 공간">
       <button class="brand" data-action="home" aria-label="브루슬롯 첫 화면">
         <img src="./assets/mark.svg" alt="" width="42" height="42">
         <span><strong>브루슬롯</strong><small>Brewslot</small></span>
       </button>
+      <div class="sidebar-label">워크스페이스</div>
       <nav id="navigation" class="navigation" aria-label="주요 메뉴"></nav>
+      <div class="sidebar-bottom">
+        <button class="sidebar-help" data-action="help" aria-label="사용 안내" title="사용 안내"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span>사용 안내</span></button>
+        <button class="sidebar-help" data-action="install" aria-label="앱 설치" title="앱 설치"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>앱 설치</span></button>
       <div id="account" class="account"></div>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div class="workspace-crumb"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span id="workspace-name">매장 운영</span><span class="crumb-sep">/</span><strong id="current-page">입고 일정</strong></div>
+        <div id="modebar" class="modebar"></div>
+      </header>
+      <main id="main" class="main" tabindex="-1"></main>
     </div>
-  </header>
-  <div id="modebar" class="modebar"></div>
-  <main id="main" class="main" tabindex="-1"></main>
+  </div>
+  <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
+  <aside id="inspector" class="inspector" role="dialog" aria-modal="true" aria-labelledby="inspector-title" hidden>
+    <div class="inspector-head"><div><small>납품 상세</small><h2 id="inspector-title"></h2></div>
+      <div class="inspector-tools"><button class="icon-button" data-action="refresh-inspector" aria-label="상세 새로고침" title="상세 새로고침"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      <button class="icon-button" data-action="close-inspector" aria-label="상세 패널 닫기"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    </div>
+    <div id="inspector-body" class="inspector-body"></div>
+  </aside>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <div class="dialog-head">
       <h2 id="dialog-title"></h2>
@@ -58,6 +81,12 @@
     </div>
     <div id="dialog-body" class="dialog-body"></div>
     <p id="dialog-error" class="form-error" role="alert" hidden></p>
+  </dialog>
+  <dialog id="calendar-warning" aria-labelledby="calendar-warning-title">
+    <div class="dialog-head"><h2 id="calendar-warning-title">휴일 일정 확인</h2></div>
+    <div class="dialog-body stack"><p>주말이나 공휴일에는 매장 수령 가능 여부를 확인하세요.</p><ul id="calendar-warning-list"></ul>
+      <form method="dialog" class="form-actions"><button class="button" value="cancel">돌아가기</button><button class="button primary" value="continue">확인 후 계속</button></form>
+    </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <noscript><p class="noscript">브루슬롯을 사용하려면 JavaScript를 켜 주세요.</p></noscript>

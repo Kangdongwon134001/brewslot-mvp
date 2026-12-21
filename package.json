@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test test/*.test.js",
-    "build:pages": "node --check public/domain.js && node --check public/app.js && node --check public/demo.js && node --check public/zip-guard.js"
+    "build:pages": "node --check public/holiday-data.js && node --check public/domain.js && node --check public/app.js && node --check public/demo.js && node --check public/zip-guard.js && node --check public/pwa.js && node --check public/sw.js"
   },
   "devDependencies": {
     "playwright-core": "^1.54.0"

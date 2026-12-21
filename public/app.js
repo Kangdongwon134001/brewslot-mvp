@@ -7,6 +7,8 @@
   const fmtDate = (date, options) => new Intl.DateTimeFormat('ko-KR', { timeZone: 'UTC', ...options }).format(new Date(date + 'T12:00:00Z'));
   const statusLabel = { pending: '확인 대기', confirmed: '확정', delivered: '입고 완료', cancelled: '취소' };
   let role = 'store', mode = 'demo', view = null, page = 'schedule', date = D.seoulDate(), storeId = '', viewMode = 'time', spaceTime = 510;
+  let boardScope = 'day', issueFilter = '', groupBy = 'supplier', lastWorkspaceRole = '', inspectorId = '', inspectorTrigger = null, installPrompt = null;
+  const selectedIds = new Set();
   let apiBase = null, token = '', settingsDraft = null, importRows = null, toastTimer, lastDrag = 0, lastSnapshot = '';
   try {
     const configured = localStorage.getItem('brewslot-api');
@@ -32,9 +34,22 @@
     if (!$('#dialog').open) $('#dialog').showModal();
   }
   function closeModal() { if ($('#dialog').open) $('#dialog').close(); }
+  async function confirmCalendar(days) {
+    const warnings = [...new Set(days)].map(day => ({ day, reasons: D.calendarWarnings(day) })).filter(x => x.reasons.length);
+    if (!warnings.length) return true;
+    const dialog = $('#calendar-warning');
+    $('#calendar-warning-list').innerHTML = warnings.slice(0, 8).map(x => '<li>' + esc(x.day + ' · ' + x.reasons.join(', ')) + '</li>').join('') +
+      (warnings.length > 8 ? '<li>외 ' + (warnings.length - 8) + '일</li>' : '');
+    dialog.returnValue = '';
+    return new Promise(resolve => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'continue'), { once: true });
+      dialog.showModal();
+    });
+  }
   function error(e) {
     const text = e?.message || '요청을 처리하지 못했습니다.';
     if ($('#dialog').open) { $('#dialog-error').textContent = text; $('#dialog-error').hidden = false; }
+    else if (inspectorId) { $('#inspector-error').textContent = text; $('#inspector-error').hidden = false; }
     else toast(text);
   }
   async function request(method, path, body = {}, auth = true) {
@@ -54,10 +69,17 @@
     const next = await request('GET', '/api/state');
     const snapshot = JSON.stringify(next);
     view = next; lastSnapshot = snapshot;
-    if (!view.stores.some(o => o.id === storeId)) storeId = view.stores[0]?.id || '';
+    if (!(isSupplier() && storeId === '*') && !view.stores.some(o => o.id === storeId)) storeId = view.stores[0]?.id || '';
     if (!view.user || !selectedStore()) viewMode = 'time';
   }
   async function changed(message) { await refresh(); closeModal(); render(); toast(message); }
+  function pendingRevisions() {
+    return new Map((view?.deliveries || []).filter(d => d.state === 'pending' && d.pendingBy !== ownSide()).map(d => [d.id, d.revision]));
+  }
+  function notifyIncoming(before) {
+    const incoming = [...pendingRevisions()].filter(([id, revision]) => before.get(id) !== revision).length;
+    if (incoming) toast('새 일정 제안 ' + incoming + '건이 도착했습니다.');
+  }
   function navItems() {
     return isSupplier()
       ? [['schedule', '납품 일정', 'calendar'], ['list', '납품 요청', 'box'], ['connections', '연결 매장', 'store'], ['integration', '시스템 연동', 'link'], ['commission', '제휴 분석', 'chart']]
@@ -65,74 +87,129 @@
   }
   function header() {
     const items = navItems();
+    const workspaceRole = isSupplier() ? 'supplier' : 'store';
+    if (workspaceRole !== lastWorkspaceRole) { groupBy = isSupplier() ? 'buyer' : 'supplier'; lastWorkspaceRole = workspaceRole; }
     if (!items.some(x => x[0] === page)) page = 'schedule';
-    $('#navigation').innerHTML = items.map(([id, name, ico]) => '<button class="nav-button ' + (page === id ? 'active' : '') + '" data-action="nav" data-page="' + id + '" ' + (page === id ? 'aria-current="page"' : '') + '>' + icon(ico) + '<span>' + esc(name) + '</span></button>').join('');
-    $('#account').innerHTML = '<button class="account-button" data-action="account"><span class="avatar">' + icon(isSupplier() ? 'truck' : 'store') + '</span><span>' + esc(view.org.name) + '</span>' + icon('down') + '</button>';
+    $('#navigation').innerHTML = items.map(([id, name, ico]) => '<button class="nav-button ' + (page === id ? 'active' : '') + '" data-action="nav" data-page="' + id + '" aria-label="' + esc(name) + '" title="' + esc(name) + '" ' + (page === id ? 'aria-current="page"' : '') + '>' + icon(ico) + '<span>' + esc(name) + '</span></button>').join('');
+    $('#workspace-name').textContent = isSupplier() ? '납품업체 운영' : '매장 운영';
+    $('#current-page').textContent = items.find(x => x[0] === page)?.[1] || '입고 일정';
+    $('#account').innerHTML = '<button class="account-button" data-action="account" aria-label="' + esc(view.org.name + ' 계정 메뉴') + '" title="계정 메뉴"><span class="avatar">' + icon(isSupplier() ? 'truck' : 'store') + '</span><span class="account-copy"><strong>' + esc(view.org.name) + '</strong><small>' + (isSupplier() ? '납품업체 워크스페이스' : '매장 워크스페이스') + '</small></span>' + icon('down') + '</button>';
     $('#modebar').innerHTML = mode === 'demo'
-      ? '<div class="mode-inner"><div class="mode-copy"><strong>체험 모드</strong><span>예시 일정은 이 브라우저에 저장됩니다.</span></div><div class="mode-actions"><div class="segmented" aria-label="체험 역할"><button data-action="demo-role" data-role="store" class="' + (role === 'store' ? 'active' : '') + '">매장</button><button data-action="demo-role" data-role="supplier" class="' + (role === 'supplier' ? 'active' : '') + '">납품업체</button></div><button class="text-button" data-action="auth">실제 운영</button></div></div>'
+      ? '<div class="mode-inner"><div class="mode-actions"><span class="mode-badge"><i></i>체험 모드</span><div class="segmented" aria-label="체험 역할"><button data-action="demo-role" data-role="store" aria-pressed="' + (role === 'store') + '" class="' + (role === 'store' ? 'active' : '') + '">매장</button><button data-action="demo-role" data-role="supplier" aria-pressed="' + (role === 'supplier') + '" class="' + (role === 'supplier' ? 'active' : '') + '">납품업체</button></div><button class="text-button" data-action="auth">실제 운영</button></div></div>'
       : '<div class="mode-inner"><div class="mode-copy"><strong>운영 계정</strong><span>서버에 저장된 일정입니다.</span></div><button class="text-button" data-action="logout">로그아웃</button></div>';
   }
   function head(title, description, actions = '') {
-    return '<div class="page-head"><div><h1>' + esc(title) + '</h1><p>' + esc(description) + '</p></div><div class="actions">' + actions + '</div></div>';
-  }
-  function datePanel() {
-    const day = new Date(date + 'T12:00:00Z').getUTCDay(), monday = D.addDays(date, -((day + 6) % 7));
-    const days = Array.from({ length: 7 }, (_, i) => D.addDays(monday, i));
-    return '<section class="date-panel"><div class="date-head"><strong>' + esc(fmtDate(date, { year: 'numeric', month: 'long' })) + '</strong>' +
-      '<div class="date-controls"><button class="icon-button" data-action="day-prev" aria-label="이전 날"><span class="rotate">' + icon('chevron') + '</span></button>' +
-      '<input aria-label="날짜 선택" id="date-picker" type="date" value="' + date + '">' +
-      '<button class="icon-button" data-action="day-next" aria-label="다음 날">' + icon('chevron') + '</button>' +
-      '<button class="button small" data-action="today">오늘</button></div></div><div class="week">' +
-      days.map(d => '<button class="day ' + (d === date ? 'active' : '') + '" data-action="date" data-date="' + d + '" aria-pressed="' + (d === date) + '"><span>' + esc(fmtDate(d, { weekday: 'short' })) + '</span><b>' + Number(d.slice(-2)) + '</b></button>').join('') + '</div></section>';
+    return '<div class="page-head"><div><h1>' + esc(title) + '</h1>' + (description ? '<p>' + esc(description) + '</p>' : '') + '</div><div class="actions">' + actions + '</div></div>';
   }
   function storePicker() {
     if (!isSupplier() || view.stores.length < 2) return '';
-    return '<label class="field" style="margin-bottom:14px;max-width:300px">매장 선택<select id="store-picker">' + view.stores.map(o => '<option value="' + esc(o.id) + '" ' + (o.id === selectedStore()?.id ? 'selected' : '') + '>' + esc(o.name) + '</option>').join('') + '</select></label>';
+    return '<label class="field store-picker">매장 선택<select id="store-picker"><option value="*" ' + (storeId === '*' ? 'selected' : '') + '>전체 매장</option>' + view.stores.map(o => '<option value="' + esc(o.id) + '" ' + (o.id === storeId ? 'selected' : '') + '>' + esc(o.name) + '</option>').join('') + '</select></label>';
   }
-  function issues(ds, o) {
-    return D.proposedIssues(ds, o, view.busy.filter(b => b.storeId === o.id && b.date === date));
+  const mondayOf = d => D.addDays(d, -((new Date(d + 'T12:00:00Z').getUTCDay() + 6) % 7));
+  function shiftMonth(d, n) {
+    const x = new Date(d.slice(0, 7) + '-01T12:00:00Z'); x.setUTCMonth(x.getUTCMonth() + n); return x.toISOString().slice(0, 10);
   }
-  function layoutEvents(ds, start, scale) {
-    const sorted = ds.slice().sort((a, b) => a.start - b.start || b.duration - a.duration);
-    const groups = []; let current = [], bottom = -1;
-    for (const d of sorted) {
-      const top = (d.start - start) * scale, end = top + Math.max(76, d.duration * scale - 4);
-      if (current.length && top >= bottom) { groups.push(current); current = []; bottom = -1; }
-      current.push({ d, top, end }); bottom = Math.max(bottom, end);
+  function scopeRange() {
+    if (boardScope === 'month') {
+      const first = date.slice(0, 7) + '-01'; return [first, D.addDays(shiftMonth(first, 1), -1)];
     }
-    if (current.length) groups.push(current);
-    return groups.flatMap(g => {
-      const lanes = [];
-      for (const x of g) {
-        let lane = lanes.findIndex(end => end <= x.top);
-        if (lane < 0) lane = lanes.length;
-        lanes[lane] = x.end; x.lane = lane;
-      }
-      return g.map(x => ({ ...x, count: lanes.length }));
+    const first = boardScope === 'week' ? mondayOf(date) : date;
+    return [first, boardScope === 'week' ? D.addDays(first, 6) : first];
+  }
+  function boardDeliveries() {
+    const o = selectedStore(); return (view.deliveries || []).filter(d => (isSupplier() && storeId === '*' || d.storeId === o?.id) && d.state !== 'cancelled');
+  }
+  function currentClock() {
+    const now = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Seoul', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(new Date());
+    return { today: D.seoulDate(), minute: D.minute(now) };
+  }
+  function phaseFor(d, clock) {
+    if (d.state === 'delivered') return 'done';
+    const confirmed = D.confirmedSlot(d);
+    return confirmed && confirmed.date === clock.today && confirmed.start <= clock.minute && confirmed.start + d.duration > clock.minute ? 'active' : 'upcoming';
+  }
+  function flagsFor(ds) {
+    const conflicts = {};
+    for (const key of new Set(ds.map(d => d.storeId + '/' + d.date))) {
+      const same = ds.filter(d => d.storeId + '/' + d.date === key), o = view.stores.find(s => s.id === same[0].storeId), day = same[0].date;
+      const reserved = view.deliveries.filter(d => d.storeId === o.id && d.state !== 'cancelled' && d.confirmedStart != null &&
+        (d.confirmedDate || d.date) === day && ((d.confirmedDate || d.date) !== d.date || d.confirmedStart !== d.start))
+        .map(d => ({ id: d.id, start: d.confirmedStart, duration: d.duration, req: d.req }));
+      Object.assign(conflicts, D.proposedIssues(same, o, view.busy.filter(b => b.storeId === o.id && b.date === day).concat(reserved)));
+    }
+    const clock = currentClock(), { today, minute } = clock;
+    return d => ({
+      risk: d.state !== 'delivered' && (Boolean(conflicts[d.id]) || d.date < today || (d.date === today && d.start + d.duration < minute)),
+      change: d.state === 'pending' && d.confirmedStart != null,
+      approval: d.state === 'pending' && (d.pendingBy !== ownSide() || (!d.supplierId && !isSupplier())),
+      phase: phaseFor(d, clock),
+      conflict: Boolean(conflicts[d.id])
     });
   }
-  function timeline(ds, o, problems) {
-    const start = Math.max(0, Math.floor(Math.min(o.open, ...ds.map(d => d.start)) / 30) * 30);
-    const end = Math.min(1440, Math.ceil(Math.max(start + 180, ...ds.map(d => d.start + d.duration + 25)) / 30) * 30);
-    const scale = 3.6, height = (end - start) * scale;
-    let labels = '', lines = '';
-    for (let t = start; t <= end; t += 30) {
-      const y = (t - start) * scale;
-      lines += '<i class="gridline ' + (t % 60 ? 'half' : '') + '" style="top:' + y + 'px"></i>';
-      if (t % 60 === 0 || end - start < 210) labels += '<span class="time-label" style="top:' + y + 'px">' + D.time(t) + '</span>';
+  function boardSummary(all) {
+    const [first, last] = scopeRange(), ds = all.filter(d => d.date >= first && d.date <= last), flags = flagsFor(ds);
+    const counts = ['risk', 'change', 'approval'].map(k => ds.filter(d => flags(d)[k]).length);
+    const quantity = d => Number(d.quantity || 1), clock = currentClock();
+    const progress = all.filter(d => { const day = D.confirmedSlot(d)?.date || d.date; return day >= first && day <= last; });
+    const total = progress.reduce((n, d) => n + quantity(d), 0);
+    const phases = ['done', 'active', 'upcoming'].map(k => progress.filter(d => phaseFor(d, clock) === k).reduce((n, d) => n + quantity(d), 0));
+    const riskBanner = counts[0] ? '<button class="risk-banner" data-action="issue-filter" data-filter="risk">' + icon('alert') + '<span>지연 위험 ' + counts[0] + '건 · 자원 겹침 또는 예정 시간 경과</span><b>일정 확인 ' + icon('chevron') + '</b></button>' : '';
+    return '<section class="board-summary" aria-label="납품 현황 요약"><div class="summary-head"><h2>운영 현황</h2>' +
+      '<div class="segmented scope-switch" aria-label="현황 기간">' + [['day', '당일'], ['week', '금주'], ['month', '이달']].map(([k, label]) =>
+        '<button data-action="scope" data-scope="' + k + '" aria-pressed="' + (boardScope === k) + '" class="' + (boardScope === k ? 'active' : '') + '">' + label + '</button>').join('') + '</div></div>' +
+      '<div class="summary-content"><div class="issue-filters">' + [['risk', '지연 위험', 'alert'], ['change', '일정 변경 요청', 'refresh'], ['approval', '승인 대기', 'clock']].map(([key, label, ico], i) =>
+        '<button class="issue-filter issue-' + key + (issueFilter === key ? ' active' : '') + '" data-action="issue-filter" data-filter="' + key + '" aria-pressed="' + (issueFilter === key) + '">' + icon(ico) + '<span>' + label + '</span><b>' + counts[i] + '</b></button>').join('') + '</div>' +
+      '<div class="progress-summary"><div class="progress-heading"><span>납품 진행 · 포장 단위</span><b>총 ' + total.toLocaleString('ko-KR') + '개 · ' + progress.length + '건</b></div>' +
+      '<div class="progress-track" aria-label="완료 ' + phases[0] + '개, 진행 ' + phases[1] + '개, 예정 ' + phases[2] + '개">' +
+      phases.map((n, i) => '<i class="phase-' + i + '" style="width:' + (total ? n / total * 100 : 0) + '%"></i>').join('') + '</div>' +
+      '<div class="progress-legend">' + ['완료', '진행', '예정'].map((x, i) => '<span><i class="phase-' + i + '"></i>' + x + ' <b>' + phases[i] + '</b></span>').join('') + '</div></div></div>' + riskBanner + '</section>';
+  }
+  function boardToolbar() {
+    const label = viewMode === 'month' || (viewMode === 'list' && boardScope === 'month') ? fmtDate(date, { year: 'numeric', month: 'long' }) : fmtDate(date, { month: 'long', day: 'numeric', weekday: 'short' });
+    return '<div class="board-toolbar"><div class="board-date"><button class="icon-button" data-action="board-prev" aria-label="이전 기간"><span class="rotate">' + icon('chevron') + '</span></button>' +
+      '<button class="icon-button" data-action="board-next" aria-label="다음 기간">' + icon('chevron') + '</button><strong>' + esc(label) + '</strong>' +
+      '<input id="date-picker" type="date" aria-label="날짜 선택" value="' + date + '"><button class="button small" data-action="today">오늘</button></div>' +
+      '<div class="segmented board-views" aria-label="일정 보기">' + [['time', '타임라인'], ['week', '주간'], ['month', '월간'], ['list', '목록'], ['space', '공간']].map(([key, label]) =>
+        '<button data-action="view-mode" data-mode="' + key + '" aria-pressed="' + (viewMode === key) + '" class="' + (viewMode === key ? 'active' : '') + '">' + label + '</button>').join('') + '</div></div>';
+  }
+  function phaseClass(d, f) {
+    return f.risk ? 'risk' : d.state === 'delivered' ? 'done' : d.state === 'pending' ? 'waiting' : 'normal';
+  }
+  function gantt(ds, o, flags) {
+    const start = Math.max(0, Math.floor((ds.length ? Math.min(...ds.map(d => d.start)) : o.open) / 30) * 30);
+    const close = Math.max(o.close, ...ds.map(d => view.stores.find(s => s.id === d.storeId)?.close || o.close));
+    const end = Math.max(start + 1, Math.min(close, Math.max(start + 180, ...ds.map(d => d.start + d.duration + 30))));
+    const span = end - start, groups = new Map();
+    for (const d of ds.slice().sort((a, b) => a.start - b.start)) {
+      const key = groupBy === 'buyer' ? view.stores.find(s => s.id === d.storeId)?.name || '매장' : groupBy === 'category' ? d.item : groupBy === 'assignee' ? d.assignee || '미지정' : d.supplierName;
+      if (!groups.has(key)) groups.set(key, []); groups.get(key).push(d);
     }
-    const layout = layoutEvents(ds, start, scale), lanes = Math.max(1, ...layout.map(x => x.count));
-    const events = layout.map(x => {
-      const d = x.d, width = 100 / x.count, top = x.top;
-      return '<button class="event tone-' + tone(d, o) + (problems[d.id] ? ' conflict' : '') + '" data-action="detail" data-id="' + esc(d.id) +
-        '" data-start="' + d.start + '" data-scale="' + scale + '" style="top:var(--event-top,' + top + 'px);height:var(--event-height,' + (x.end - x.top) + 'px);left:var(--event-left,calc(' + (x.lane * width) + '% + 5px));width:var(--event-width,calc(' + width + '% - 10px))" title="' +
-        esc(d.item + ' · ' + labelTime(d) + ' · ' + d.supplierName) + '" aria-label="' +
-        esc(d.item + ' ' + labelTime(d) + ', ' + d.supplierName + ', ' + statusLabel[d.state] + (problems[d.id] ? ', 자원 겹침' : '')) + '">' +
-        '<span class="event-copy"><strong>' + esc(d.item) + '</strong><small class="event-time">' + esc(labelTime(d)) + '</small><small class="event-supplier">' + esc(d.supplierName) + '</small></span>' +
-        (d.locked ? icon('lock') : '<span class="handle" aria-hidden="true"><i></i><i></i><i></i></span>') + '</button>';
+    const ticks = []; for (let t = Math.ceil(start / 30) * 30; t <= end; t += 30) ticks.push('<span style="left:' + (t - start) / span * 100 + '%">' + D.time(t) + '</span>');
+    const rows = [...groups].map(([name, items]) => {
+      const ends = [], bars = items.map(d => {
+        const offset = (d.start - start) / span * 100, width = d.duration / span * 100;
+        const visualEnd = offset + Math.max(width, 21); let lane = ends.findIndex(x => x <= offset);
+        if (lane < 0) lane = ends.length; ends[lane] = visualEnd;
+        return '<div class="gantt-event ' + phaseClass(d, flags(d)) + '" style="--offset:' + offset + '%;--duration:' + width + ';--bar-width:' + width + '%;top:' + (lane * 62 + 8) + 'px" data-id="' + esc(d.id) + '" data-span="' + span + '">' +
+          '<button class="gantt-open" data-action="detail" data-id="' + esc(d.id) + '" title="' + esc(d.item + ' · ' + labelTime(d)) + '"><i class="gantt-fill"></i><strong>' + esc(d.item) + '</strong><small>' + esc(labelTime(d)) + ' · ' + esc(flags(d).risk ? '위험' : statusLabel[d.state]) + '</small></button>' +
+          '<label class="bar-select" title="일괄 선택"><input type="checkbox" data-select-id="' + esc(d.id) + '" aria-label="' + esc(d.item + ' 선택') + '" ' + (selectedIds.has(d.id) ? 'checked' : '') + (d.locked || d.state === 'delivered' ? ' disabled' : '') + '></label></div>';
+      }).join('');
+      return '<div class="gantt-row"><div class="gantt-group"><strong>' + esc(name) + '</strong><small>' + items.length + '건</small></div><div class="gantt-track" style="height:' + Math.max(78, ends.length * 62 + 12) + 'px">' + bars + '</div></div>';
     }).join('');
-    return '<div class="timeline-scroll"><div class="timeline" data-lanes="' + lanes + '" style="height:var(--timeline-height,' + height + 'px)"><div class="time-axis">' + labels +
-      '</div><div class="plot">' + lines + events + '</div></div></div>';
+    return '<div class="gantt-options"><label>묶기 <select id="group-by"><option value="buyer" ' + (groupBy === 'buyer' ? 'selected' : '') + '>발주처별</option><option value="supplier" ' + (groupBy === 'supplier' ? 'selected' : '') + '>납품업체별</option>' +
+      '<option value="category" ' + (groupBy === 'category' ? 'selected' : '') + '>품목별</option><option value="assignee" ' + (groupBy === 'assignee' ? 'selected' : '') + '>담당자별</option></select></label>' +
+      '<span>막대를 끌어 시간 변경을 제안할 수 있습니다.</span></div>' + (rows ? '<div class="gantt-scroll"><div class="gantt-chart" style="--grid-step:' + 30 / span * 100 + '%"><div class="gantt-axis"><span>구분</span><div>' + ticks.join('') + '</div></div>' + rows + '</div></div>' : '<div class="empty"><strong>표시할 일정이 없습니다</strong>날짜나 필터를 바꿔 확인하세요.</div>');
+  }
+  function calendarView(all) {
+    const monthly = viewMode === 'month', first = monthly ? mondayOf(date.slice(0, 7) + '-01') : mondayOf(date);
+    const days = Array.from({ length: monthly ? 42 : 7 }, (_, i) => D.addDays(first, i));
+    return '<div class="calendar-grid ' + (monthly ? 'monthly' : 'weekly') + '">' + days.map(day => {
+      const daily = all.filter(d => d.date === day), flags = flagsFor(daily);
+      const ds = daily.filter(d => !issueFilter || flags(d)[issueFilter]);
+      return '<div class="calendar-day ' + (day.slice(0, 7) !== date.slice(0, 7) && monthly ? 'outside' : '') + '" data-drop-date="' + day + '">' +
+        '<button class="calendar-date" data-action="open-day" data-date="' + day + '">' + esc(fmtDate(day, { weekday: 'short' })) + ' ' + Number(day.slice(-2)) + '</button>' +
+        ds.map(d => '<button class="calendar-item ' + phaseClass(d, flags(d)) + '" draggable="' + (!d.locked && d.state !== 'delivered') + '" data-drag-id="' + esc(d.id) + '" data-action="detail" data-id="' + esc(d.id) + '"><small>' + D.time(d.start) + (storeId === '*' ? ' · ' + esc(view.stores.find(s => s.id === d.storeId)?.name) : '') + '</small><strong>' + esc(d.item) + '</strong></button>').join('') + '</div>';
+    }).join('') + '</div>';
   }
   function resourceView(ds, o) {
     const t = Math.max(o.open, Math.min(o.close - 1, spaceTime));
@@ -178,31 +255,26 @@
     const o = selectedStore();
     const actions = button(isSupplier() ? '납품 요청' : '납품 추가', 'add', 'primary', 'plus', !o ? 'disabled' : '') +
       (!isSupplier() && o ? button('자동 배치', 'auto', '', 'spark') : '');
-    let html = head(isSupplier() ? '납품 일정' : '매장 입고 일정', isSupplier() ? '연결된 매장에 납품 시간을 제안하고 확인하세요.' : '납품 시간과 검수 자원을 한눈에 조율하세요.', actions);
+    let html = head(isSupplier() ? '납품 일정' : '매장 입고 일정', '', actions);
     if (!o) return html + '<section class="panel empty"><strong>연결된 매장이 없어요</strong>매장에서 받은 초대 코드로 먼저 연결해 주세요.' + button('매장 연결', 'connect', 'primary', 'link') + '</section>';
-    const ds = dayDeliveries().sort((a, b) => a.start - b.start), problems = issues(ds, o);
-    const conflicts = ds.filter(d => problems[d.id]), pending = ds.filter(d => d.state === 'pending');
-    const plan = !isSupplier() && conflicts.length ? D.plan(ds, o) : null;
-    const change = plan?.changes[0], changed = ds.find(d => d.id === change?.id);
-    html += storePicker() + datePanel() + '<div class="workbench"><section class="panel"><div class="panel-head"><div><h2>' + (viewMode === 'space' ? '자원 배치도' : '입고 타임라인') + '</h2><p>' + (viewMode === 'space' ? '기준 시간을 바꿔 자원 사용량을 확인하세요.' : '일정을 눌러 상세 내용을 확인하세요. <span class="drag-hint">시간표에서는 끌어서 시간을 제안할 수도 있어요.</span>') + '</p></div>' +
-      '<div class="segmented view-switch" aria-label="일정 보기 방식"><button data-action="view-mode" data-mode="time" aria-pressed="' + (viewMode === 'time') + '" class="' + (viewMode === 'time' ? 'active' : '') + '">시간</button>' +
-      '<button data-action="view-mode" data-mode="space" aria-pressed="' + (viewMode === 'space') + '" class="' + (viewMode === 'space' ? 'active' : '') + '">공간</button></div></div>';
-    html += viewMode === 'space' ? resourceView(ds, o) : timeline(ds, o, problems);
-    html += '</section><aside class="side-stack"><section class="panel side-section"><div class="section-heading">' + icon('alert') + '<h2>일정 점검</h2></div>' +
-      '<p class="description">' + ds.length + '건의 입고 일정</p>';
-    if (conflicts.length) {
-      html += '<div class="alert-box"><h3>' + icon('alert') + ' 자원 겹침 ' + conflicts.length + '건</h3><p>' +
-        (changed ? esc(changed.item) + ' 시간을 조정하는 배치안을 확인하세요.' : '겹친 일정의 시간과 필요 자원을 확인해 주세요.') + '</p>';
-      if (change && changed) html += '<div class="compare"><div><small>현재</small><b>' + D.time(change.from) + '</b></div>' + icon('chevron') +
-        '<div><small>제안</small><b>' + D.time(change.to) + '</b></div></div>' + button('배치안 확인', 'auto', 'small', 'spark');
-      else if (!isSupplier()) html += button('배치안 확인', 'auto', 'small', 'spark');
-      else html += button('일정 확인', 'detail', 'small', 'clock', 'data-id="' + esc(conflicts[0].id) + '"');
-      html += '</div>';
-    } else html += '<div class="okay-box">' + icon('check') + '<span>현재 표시된 일정에 자원 겹침이 없어요.</span></div>';
-    if (pending.length) html += '<div class="delivery-list"><p class="hint">확인 대기 ' + pending.length + '건</p>' + pending.map(d => row(d, o)).join('') + '</div>';
-    html += '</section><section class="panel side-section"><div class="section-heading">' + icon('box') + '<h2>선택일 납품</h2></div><div class="delivery-list">' +
-      (ds.length ? ds.map(d => row(d, o, problems)).join('') : '<p class="hint">등록된 일정이 없습니다.</p>') + '</div></section></aside></div>';
+    const all = boardDeliveries(), [first, last] = scopeRange(), scoped = all.filter(d => d.date >= first && d.date <= last);
+    const flags = flagsFor(scoped), filtered = scoped.filter(d => !issueFilter || flags(d)[issueFilter]);
+    const day = filtered.filter(d => d.date === date);
+    html += storePicker() + boardSummary(all) + '<section class="panel schedule-workspace"><div class="schedule-title"><h2>일정 보드</h2>' +
+      (issueFilter ? '<button class="filter-clear" data-action="clear-filter">필터 해제 ' + icon('close') + '</button>' : '') + '</div>' + boardToolbar();
+    if (selectedIds.size) html += '<div class="bulk-bar"><b>' + selectedIds.size + '건 선택</b>' + button('일괄 변경', 'bulk', 'small', 'refresh') + button('선택 해제', 'clear-selection', 'small') + '</div>';
+    html += viewMode === 'space' ? resourceView(day, o) : viewMode === 'week' || viewMode === 'month' ? calendarView(all) :
+      viewMode === 'list' ? boardList(filtered, flags) : gantt(day, o, flags);
+    html += '</section>';
     return html;
+  }
+  function boardList(ds, flags) {
+    if (!ds.length) return '<div class="empty"><strong>표시할 일정이 없습니다</strong>날짜나 필터를 바꿔 확인하세요.</div>';
+    return '<div class="table-wrap"><table class="board-table"><thead><tr><th>선택</th><th>납품일</th><th>시간</th><th>품목</th>' + (storeId === '*' ? '<th>매장</th>' : '') + '<th>거래처</th><th>담당자</th><th>상태</th></tr></thead><tbody>' +
+      ds.slice().sort((a, b) => a.date.localeCompare(b.date) || a.start - b.start).map(d => '<tr><td><input type="checkbox" data-select-id="' + esc(d.id) + '" aria-label="' + esc(d.item + ' 선택') + '" ' + (selectedIds.has(d.id) ? 'checked' : '') + (d.locked || d.state === 'delivered' ? ' disabled' : '') + '></td>' +
+        '<td>' + esc(d.date) + '</td><td>' + esc(labelTime(d)) + '</td><td><button data-action="detail" data-id="' + esc(d.id) + '">' + esc(d.item) + '</button></td>' +
+        (storeId === '*' ? '<td>' + esc(view.stores.find(s => s.id === d.storeId)?.name) + '</td>' : '') + '<td>' + esc(d.supplierName) + '</td><td>' + esc(d.assignee || '미지정') + '</td>' +
+        '<td><span class="state-pill ' + phaseClass(d, flags(d)) + '">' + (flags(d).risk ? '지연 위험' : statusLabel[d.state]) + '</span></td></tr>').join('') + '</tbody></table></div>';
   }
   function listPage() {
     const o = selectedStore(), ds = view.deliveries.filter(d => d.state !== 'cancelled').sort((a, b) => b.date.localeCompare(a.date) || a.start - b.start);
@@ -219,39 +291,72 @@
       ds.map(d => '<tr><td>' + esc(d.date) + '</td><td>' + esc(labelTime(d)) + '</td><td><button data-action="detail" data-id="' + esc(d.id) + '">' + esc(d.item) + '</button></td><td>' + esc(d.supplierName) + '</td><td>' + status(d) + '</td></tr>').join('') +
       '</tbody></table></div>';
   }
-  function detail(id) {
+  function closeInspector() {
+    inspectorId = ''; $('#inspector').hidden = true; $('#inspector-backdrop').hidden = true;
+    document.body.classList.remove('inspector-open');
+    if (inspectorTrigger?.isConnected) inspectorTrigger.focus(); else $('#main').focus();
+    inspectorTrigger = null;
+  }
+  const slotLabel = s => s ? s.date + ' ' + D.time(s.start) : '';
+  const displayAt = s => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(s));
+  function detail(id, refreshOnly = false) {
     const d = view.deliveries.find(x => x.id === id);
     if (!d) throw new Error('일정을 찾을 수 없습니다.');
     const o = view.stores.find(x => x.id === d.storeId), c = category(d, o), live = !['cancelled', 'delivered'].includes(d.state);
     const mayRespond = d.state === 'pending' && (d.pendingBy !== ownSide() || (!d.supplierId && !isSupplier()));
-    const fields = [['매장', o?.name], ['거래처', d.supplierName], ['품목 유형', c?.name], ['가능 시간', D.time(d.windowStart) + '–' + D.time(d.windowEnd)],
-      ['제안 시간', labelTime(d)], ['작업 시간', d.duration + '분'], ['필요 자원', o?.resources.filter(r => d.req[r.id]).map(r => r.name + ' ' + d.req[r.id]).join(', ')],
-      ['거래 금액', Number(d.amount).toLocaleString('ko-KR') + '원']];
-    if (d.confirmedStart != null && d.confirmedStart !== d.start) fields.push(['기존 확정', D.time(d.confirmedStart)]);
+    const fields = [['매장', o?.name], ['거래처', d.supplierName], ['담당자', d.assignee || '미지정'], ['품목 유형', c?.name], ['가능 시간', D.time(d.windowStart) + '–' + D.time(d.windowEnd)],
+      ['제안 일정', d.date + ' ' + labelTime(d)], ['작업 시간', d.duration + '분'], ['필요 자원', o?.resources.filter(r => d.req[r.id]).map(r => r.name + ' ' + d.req[r.id]).join(', ')],
+      ['포장 수량', Number(d.quantity || 1).toLocaleString('ko-KR') + '개'], ['거래 금액', Number(d.amount).toLocaleString('ko-KR') + '원']];
+    if (d.confirmedStart != null && (d.confirmedStart !== d.start || (d.confirmedDate || d.date) !== d.date)) fields.push(['기존 확정', slotLabel(D.confirmedSlot(d))]);
+    if (d.dependsOn) fields.push(['선행 일정', view.deliveries.find(x => x.id === d.dependsOn)?.item || '연결된 일정']);
     let html = '<div class="actions">' + status(d) + '<span class="hint">' + esc(d.date) + '</span></div><div class="detail-grid">' +
       fields.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) + '</b></div>').join('') + '</div>';
     if (d.notes) html += '<p class="notice">' + esc(d.notes) + '</p>';
     if (mayRespond && !d.supplierId) html += '<p class="notice">전화 등으로 거래처에 확인한 뒤 확정해 주세요.</p>';
     else if (d.state === 'pending') html += '<p class="hint">' + (d.pendingBy === ownSide() ? '상대방의 확인을 기다리고 있어요.' : '상대방이 시간을 제안했어요.') + '</p>';
     html += '<div class="form-actions">';
-    if (mayRespond) html += button('거절', 'reject', 'small', '', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"') +
-      button(d.supplierId ? '제안 수락' : '확인 후 확정', 'accept', 'primary', 'check', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"');
+    if (mayRespond) html += button('반려', 'reject', 'small', '', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"') +
+      button(d.supplierId ? '승인' : '확인 후 확정', 'accept', 'primary', 'check', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"');
     if (!d.locked && d.state === 'pending' && d.confirmedStart == null && d.pendingBy === ownSide())
       html += button('제안 수정', 'edit', 'small', 'settings', 'data-id="' + esc(id) + '"');
-    if (live && !d.locked) html += button('시간 제안', 'propose', '', 'clock', 'data-id="' + esc(id) + '"');
+    if (live && !d.locked) html += button(mayRespond ? '역제안' : '일정 변경 제안', 'propose', '', 'clock', 'data-id="' + esc(id) + '"');
     if (live && !isSupplier()) {
       html += button(d.locked ? '고정 해제' : '시간 고정', 'lock', 'small', 'lock', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"');
       if (d.state === 'confirmed') html += button('입고 완료', 'complete', 'small', 'check', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"');
       html += button('취소', 'cancel', 'small danger', '', 'data-id="' + esc(id) + '" data-revision="' + d.revision + '"');
     }
-    modal(d.item, html + '</div>');
+    html += '</div><p id="inspector-error" class="form-error" role="alert" hidden></p>';
+    html += '<section class="inspector-section"><h3>변경 이력</h3><div class="history-list">' +
+      ((d.history || []).length ? d.history.slice().reverse().map(h => '<div class="history-entry"><i></i><div><strong>' + esc(h.action) + '</strong><small>' + esc(h.actor) + ' · ' + esc(displayAt(h.at)) + '</small>' +
+        (h.from || h.to ? '<p>' + esc(h.from ? slotLabel(h.from) + ' → ' : '') + esc(slotLabel(h.to)) + '</p>' : '') + (h.reason ? '<p>' + esc(h.reason) + '</p>' : '') + '</div></div>').join('') : '<p class="hint">기록된 변경 이력이 없습니다.</p>') + '</div></section>';
+    html += '<section class="inspector-section"><h3>건별 댓글</h3><div class="comment-list">' +
+      ((d.comments || []).length ? d.comments.map(c => '<div class="comment"><strong>' + esc(c.actor) + '</strong><small>' + esc(displayAt(c.at)) + '</small><p>' + esc(c.text) + '</p></div>').join('') : '<p class="hint">아직 댓글이 없습니다.</p>') + '</div>' +
+      '<form data-form="comment" data-id="' + esc(id) + '" class="comment-form"><label class="field">댓글 작성<textarea name="text" maxlength="2000" rows="3" required placeholder="이 일정에 관한 내용을 남겨 주세요"></textarea></label><button class="button primary" type="submit">댓글 등록</button></form></section>';
+    $('#inspector-title').textContent = d.item; $('#inspector-body').innerHTML = html;
+    if (!refreshOnly) {
+      if (!inspectorId) inspectorTrigger = document.activeElement;
+      inspectorId = id; $('#inspector').hidden = false; $('#inspector-backdrop').hidden = false;
+      document.body.classList.add('inspector-open'); $('#inspector').querySelector('[data-action="close-inspector"]').focus();
+    }
   }
-  function propose(id, forced) {
+  function propose(id, forced, forcedDate) {
     const d = view.deliveries.find(x => x.id === id);
     if (!d) return;
-    modal('입고 시간 제안', '<form data-form="propose" data-id="' + esc(id) + '" data-revision="' + d.revision + '"><div class="stack"><p>' + esc(d.item) + '의 시간 변경을 제안합니다.</p>' +
+    const targetDate = forcedDate || d.date, downstream = (view.deliveries || []).filter(x => x.dependsOn === d.id && x.state !== 'cancelled');
+    modal(d.state === 'pending' && d.pendingBy !== ownSide() ? '일정 역제안' : '입고 일정 변경 제안', '<form data-form="propose" data-id="' + esc(id) + '" data-revision="' + d.revision + '"><div class="stack"><p>' + esc(d.item) + '의 변경을 제안합니다.</p>' +
+      '<label class="field">납품일<input required type="date" name="date" value="' + esc(targetDate) + '"></label>' +
       '<label class="field">시작 시간<input required type="time" name="start" value="' + D.time(forced ?? d.start) + '"><small>가능 범위 ' + D.time(d.windowStart) + '–' + D.time(d.windowEnd) + ' · 작업 ' + d.duration + '분</small></label>' +
+      '<label class="field">변경 사유<textarea name="reason" maxlength="500" rows="3" required placeholder="예) 자재 수급 지연"></textarea></label>' +
+      (downstream.length ? '<p class="notice">후속 일정 ' + downstream.length + '건이 연결되어 있습니다. 변경 시 후속 일정의 순서를 확인해야 합니다.</p>' : '') +
       '<p class="hint">연결된 상대방이 수락하면 확정됩니다.</p></div><div class="form-actions"><button class="button primary" type="submit">시간 제안</button></div></form>');
+  }
+  function bulkModal() {
+    const ds = view.deliveries.filter(d => selectedIds.has(d.id));
+    if (!ds.length) return;
+    modal('일괄 변경 제안', '<form data-form="bulk"><div class="stack"><p>선택한 일정 ' + ds.length + '건의 납품일을 함께 이동합니다.</p>' +
+      '<label class="field">이동 일수<input type="number" name="days" min="-30" max="30" value="1" required><small>앞당기려면 음수를 입력하세요.</small></label>' +
+      '<label class="field">변경 사유<textarea name="reason" maxlength="500" required rows="3"></textarea></label>' +
+      '<p class="hint">상대방 승인 후 확정됩니다. 휴무일과 고정 일정은 변경할 수 없습니다.</p></div><div class="form-actions"><button class="button primary" type="submit">일괄 제안</button></div></form>');
   }
   function addForm() {
     if (!view.stores.length) return connectModal();
@@ -264,10 +369,13 @@
       '<label class="field full">품목<input name="item" maxlength="80" placeholder="예) 우유 정기 납품" required></label>' +
       '<label class="field">품목 유형<select name="categoryId" id="form-category"></select></label>' +
       '<label class="field">납품일<input type="date" name="date" value="' + date + '" required></label>' +
+      '<label class="field">담당자<input name="assignee" maxlength="50" placeholder="담당자 이름"></label>' +
+      '<label class="field">선행 일정<select name="dependsOn" id="form-dependency"><option value="">없음</option></select></label>' +
       '<label class="field">가능 시작<input type="time" name="windowStart" value="' + D.time(start) + '" required></label>' +
       '<label class="field">가능 종료<input type="time" name="windowEnd" value="' + D.time(end) + '" required></label>' +
       '<label class="field">검수 시간(분)<input name="duration" type="number" min="5" max="240" value="' + (o.categories[0]?.duration || 20) + '" required></label>' +
       '<label class="field">제안 시작<input type="time" name="start" value="' + D.time(start) + '" required></label>' +
+      '<label class="field full">포장 수량<input name="quantity" type="number" min="1" max="100000" value="1" required><small>박스나 묶음 등 매장에서 정한 포장 단위의 개수입니다.</small></label>' +
       '<label class="field full">거래 금액(원)<input type="number" name="amount" min="0" max="1000000000" value="0"></label>' +
       '<label class="field full">메모<textarea name="notes" maxlength="500" rows="2"></textarea></label></div>' +
       '<div class="form-actions"><button type="submit" class="button primary">제안 등록</button></div></form>');
@@ -278,6 +386,9 @@
     if (!o || !select) return;
     select.innerHTML = o.categories.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
     select.dataset.store = id;
+    const dep = $('#form-dependency');
+    if (dep) dep.innerHTML = '<option value="">없음</option>' + view.deliveries.filter(d => d.storeId === id && d.state !== 'cancelled' && d.id !== dep.form.dataset.id)
+      .map(d => '<option value="' + esc(d.id) + '">' + esc(d.date + ' · ' + d.item) + '</option>').join('');
   }
   function editForm(id) {
     const d = view.deliveries.find(x => x.id === id);
@@ -295,7 +406,8 @@
     f.elements.date.value = d.date; f.elements.date.readOnly = true;
     f.elements.windowStart.value = D.time(d.windowStart); f.elements.windowEnd.value = D.time(d.windowEnd);
     f.elements.duration.value = d.duration; f.elements.start.value = D.time(d.start);
-    f.elements.amount.value = d.amount; f.elements.notes.value = d.notes || '';
+    f.elements.quantity.value = d.quantity || 1; f.elements.amount.value = d.amount; f.elements.notes.value = d.notes || '';
+    f.elements.assignee.value = d.assignee || ''; f.elements.dependsOn.value = d.dependsOn || '';
     $('#dialog-title').textContent = '납품 제안 수정';
     f.querySelector('[type=submit]').textContent = '수정 저장';
   }
@@ -328,7 +440,10 @@
       '<form id="settings-form" data-form="settings" class="panel content-panel"><section class="settings-section"><h2>매장 정보</h2><div class="form-grid">' +
       '<label class="field full">매장 이름<input name="name" maxlength="60" required value="' + esc(o.name) + '"></label>' +
       '<label class="field">수령 시작<input type="time" name="open" required value="' + D.time(o.open) + '"></label>' +
-      '<label class="field">수령 종료<input type="time" name="close" required value="' + D.time(o.close) + '"></label></div></section>' +
+      '<label class="field">수령 종료<input type="time" name="close" required value="' + D.time(o.close) + '"></label>' +
+      '<fieldset class="closed-days full"><legend>정기 휴무 요일</legend>' + ['일', '월', '화', '수', '목', '금', '토'].map((day, i) =>
+        '<label><input type="checkbox" data-closed-day="' + i + '" ' + ((o.closedWeekdays || []).includes(i) ? 'checked' : '') + '> ' + day + '</label>').join('') + '</fieldset>' +
+      '<label class="field full">공휴일·임시 휴무일<textarea name="closedDates" rows="2" placeholder="2026-12-25, 2027-01-01">' + esc((o.closedDates || []).join(', ')) + '</textarea><small>날짜를 쉼표나 줄바꿈으로 구분하세요.</small></label></div></section>' +
       '<section class="settings-section"><div class="toolbar"><h2>검수 자원</h2><button type="button" class="button small" data-action="add-resource">' + icon('plus') + '자원 추가</button></div>' +
       '<p class="hint">자원 이름과 동시 수용량을 입력하세요.</p>' + resources + '</section>' +
       '<section class="settings-section"><div class="toolbar"><h2>품목 유형</h2><button type="button" class="button small" data-action="add-category">' + icon('plus') + '유형 추가</button></div>' +
@@ -340,6 +455,8 @@
     if (!f || !settingsDraft) return;
     const fd = new FormData(f), o = settingsDraft;
     o.name = fd.get('name'); o.open = D.minute(fd.get('open')); o.close = D.minute(fd.get('close'));
+    o.closedWeekdays = [...f.querySelectorAll('[data-closed-day]:checked')].map(x => Number(x.dataset.closedDay));
+    o.closedDates = String(fd.get('closedDates') || '').split(/[\s,]+/).filter(Boolean);
     o.resources.forEach((r, i) => {
       r.name = f.querySelector('[data-r-name="' + i + '"]').value;
       r.capacity = Number(f.querySelector('[data-r-cap="' + i + '"]').value);
@@ -431,7 +548,14 @@
     modal('계정 및 이용 안내', '<div class="stack"><p><strong>' + esc(view.org.name) + '</strong></p><p class="hint">' +
       (mode === 'demo' ? '체험 데이터는 이 브라우저에 저장됩니다.' : '운영 계정 ' + esc(view.user.email)) + '</p>' +
       '<div class="actions">' + (mode === 'demo' ? button('실제 운영 로그인', 'auth', 'primary', 'lock') + button('체험 초기화', 'reset-demo', '', 'refresh')
-        : button('체험 모드로 이동', 'logout', '', 'refresh')) + button('사용 안내', 'help', '', 'help') + '</div></div>');
+        : button('체험 모드로 이동', 'logout', '', 'refresh')) + button('사용 안내', 'help', '', 'help') + button('앱 설치', 'install', '', 'download') + '</div></div>');
+  }
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; });
+  window.addEventListener('appinstalled', () => { installPrompt = null; toast('브루슬롯 앱이 설치됐습니다.'); });
+  async function installApp() {
+    if (installPrompt) { const p = installPrompt; installPrompt = null; await p.prompt(); await p.userChoice; return; }
+    modal('브루슬롯 앱 설치', '<div class="stack"><p>지원되는 브라우저의 메뉴에서 앱 설치 또는 홈 화면에 추가를 선택하세요.</p>' +
+      '<p class="hint">iPhone·iPad에서는 Safari의 공유 메뉴에서 홈 화면에 추가를 선택하세요. 체험 화면은 첫 방문 후 오프라인으로 열 수 있습니다. 운영 계정은 서버 연결이 필요합니다.</p></div>');
   }
   function helpModal() {
     modal('브루슬롯 사용 안내', '<div class="stack"><p><strong>매장</strong>에서 납품 가능 시간과 검수 자원을 입력하고 일정을 제안하세요.</p>' +
@@ -441,9 +565,14 @@
   }
   function render() {
     if (!view) return;
+    for (const id of selectedIds) if (!view.deliveries.some(d => d.id === id && !d.locked && !['delivered', 'cancelled'].includes(d.state))) selectedIds.delete(id);
     header();
     const pages = { schedule, list: listPage, settings: settingsPage, connections: connectionsPage, integration: integrationPage, commission: commissionPage };
     $('#main').innerHTML = (pages[page] || schedule)();
+    if (inspectorId) {
+      if (view.deliveries.some(d => d.id === inspectorId)) detail(inspectorId, true);
+      else closeInspector();
+    }
     document.title = '브루슬롯 | ' + ({ schedule: '입고 일정', list: '납품 목록', settings: '매장 설정', connections: '거래처 연결', integration: '시스템 연동', commission: '제휴 분석' }[page] || '입고 일정');
   }
   function download(name, content, type) {
@@ -462,14 +591,14 @@
       D.time(d.windowEnd), d.duration, D.time(d.start), d.amount, statusLabel[d.state]]);
     download('브루슬롯_납품목록.csv', '\ufeff' + rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   }
-  const importHeaders = ['supplierName', 'item', 'category', 'date', 'windowStart', 'windowEnd', 'duration', 'start', 'amount'];
+  const importHeaders = ['supplierName', 'item', 'category', 'date', 'windowStart', 'windowEnd', 'duration', 'start', 'amount', 'quantity'];
   async function template() {
     const o = selectedStore();
     if (!o) return;
     const start = o.open, end = Math.min(o.close, start + 90);
     const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('납품');
     ws.addRow(importHeaders);
-    ws.addRow(['예시 공급사', '예시 품목', o.categories[0].name, date, D.time(start), D.time(end), o.categories[0].duration, D.time(start), 0]);
+    ws.addRow(['예시 공급사', '예시 품목', o.categories[0].name, date, D.time(start), D.time(end), o.categories[0].duration, D.time(start), 0, 1]);
     ws.columns.forEach(c => { c.width = 19; });
     const data = await wb.xlsx.writeBuffer();
     download('브루슬롯_가져오기양식.xlsx', data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -519,7 +648,7 @@
       if (!cat) throw new Error((i + 2) + '행 품목 유형을 찾을 수 없습니다.');
       return { supplierName: v.supplierName, supplierId: view.suppliers.find(s => s.name === v.supplierName)?.id || '',
         item: v.item, categoryId: cat.id, date: v.date, windowStart: D.minute(v.windowStart), windowEnd: D.minute(v.windowEnd),
-        duration: Number(v.duration), start: D.minute(v.start), amount: Number(v.amount || 0) };
+        duration: Number(v.duration), start: D.minute(v.start), amount: Number(v.amount || 0), quantity: Number(v.quantity || 1) };
     });
     modal('가져오기 확인', '<div class="stack"><p>' + importRows.length + '건을 등록할 준비가 됐습니다.</p><div>' +
       importRows.slice(0, 5).map(r => '<div class="delivery-row"><span class="row-copy"><strong>' + esc(r.item) +
@@ -557,6 +686,10 @@
   }
   async function deliveryAction(action, id, revision) {
     let path = '/api/deliveries/' + encodeURIComponent(id) + '/', payload = { revision: Number(revision) };
+    if (action === 'accept') {
+      const d = view.deliveries.find(x => x.id === id);
+      if (d && !await confirmCalendar([d.date])) return;
+    }
     if (action === 'accept' || action === 'reject') { path += 'respond'; payload.action = action; }
     else if (action === 'lock') {
       path += 'lock'; payload.locked = !view.deliveries.find(d => d.id === id).locked;
@@ -566,22 +699,46 @@
       complete: '입고 완료로 기록했습니다.', cancel: '일정을 취소했습니다.' }[action] || '저장했습니다.');
   }
   document.addEventListener('click', async e => {
-    const el = e.target.closest('[data-action]'); if (!el || el.disabled || Date.now() - lastDrag < 250) return;
+    const el = e.target.closest('[data-action]'); if (!el || el.disabled) return;
+    if (Date.now() - lastDrag < 250 && el.matches('.gantt-open')) return;
     const a = el.dataset.action;
     try {
       switch (a) {
         case 'close': closeModal(); break;
+        case 'close-inspector': closeInspector(); break;
+        case 'refresh-inspector': {
+          const draft = $('#inspector [name="text"]')?.value || ''; await refresh(); render();
+          const field = $('#inspector [name="text"]'); if (field) field.value = draft;
+          toast('상세 내용을 새로고침했습니다.'); break;
+        }
         case 'home': page = 'schedule'; settingsDraft = null; render(); break;
-        case 'nav': page = el.dataset.page; settingsDraft = null; render(); break;
+        case 'nav': if (inspectorId) closeInspector(); page = el.dataset.page; settingsDraft = null; selectedIds.clear(); issueFilter = ''; render(); break;
         case 'demo-role':
           if (mode !== 'demo') break;
           role = el.dataset.role; try { localStorage.setItem('brewslot-demo-role', role); } catch {}
+          if (inspectorId) closeInspector(); selectedIds.clear(); issueFilter = '';
           page = 'schedule'; storeId = ''; settingsDraft = null; await refresh(); closeModal(); render(); break;
         case 'date': date = el.dataset.date; render(); break;
         case 'day-prev': date = D.addDays(date, -1); render(); break;
         case 'day-next': date = D.addDays(date, 1); render(); break;
-        case 'today': date = D.seoulDate(); render(); break;
-        case 'view-mode': viewMode = el.dataset.mode; render(); break;
+        case 'today': date = D.seoulDate(); selectedIds.clear(); render(); break;
+        case 'view-mode': viewMode = el.dataset.mode; if (viewMode === 'space' && storeId === '*') { storeId = view.stores[0]?.id || ''; toast('공간은 매장별로 표시합니다.'); }
+          if (viewMode === 'week' || viewMode === 'month') { boardScope = viewMode; selectedIds.clear(); }
+          else if (viewMode === 'time' || viewMode === 'space') { boardScope = 'day'; selectedIds.clear(); } render(); break;
+        case 'scope': boardScope = el.dataset.scope; selectedIds.clear();
+          if (boardScope !== 'day' && viewMode !== 'list') viewMode = boardScope;
+          else if (boardScope === 'day' && ['week', 'month'].includes(viewMode)) viewMode = 'time'; render(); break;
+        case 'issue-filter': issueFilter = issueFilter === el.dataset.filter ? '' : el.dataset.filter; selectedIds.clear();
+          viewMode = boardScope === 'day' ? 'time' : boardScope; render(); break;
+        case 'clear-filter': issueFilter = ''; render(); break;
+        case 'board-prev': case 'board-next': {
+          const n = a === 'board-prev' ? -1 : 1;
+          const period = viewMode === 'list' ? boardScope : viewMode;
+          date = period === 'month' ? shiftMonth(date, n) : D.addDays(date, n * (period === 'week' ? 7 : 1)); selectedIds.clear(); render(); break;
+        }
+        case 'open-day': date = el.dataset.date; viewMode = 'time'; boardScope = 'day'; selectedIds.clear(); render(); break;
+        case 'clear-selection': selectedIds.clear(); render(); break;
+        case 'bulk': bulkModal(); break;
         case 'detail': detail(el.dataset.id); break;
         case 'zone': zoneModal(el.dataset.id); break;
         case 'layout-edit': layoutModal(); break;
@@ -589,8 +746,12 @@
         case 'add': addForm(); break;
         case 'propose': propose(el.dataset.id); break;
         case 'auto': await autoModal(); break;
-        case 'apply-plan':
-          await request('POST', '/api/plan/apply', { changes: el._changes || [] }); await changed('변경 제안을 등록했습니다.'); break;
+        case 'apply-plan': {
+          const dates = (el._changes || []).map(c => view.deliveries.find(d => d.id === c.id)?.date).filter(Boolean);
+          if (!await confirmCalendar(dates)) break;
+          const result = await request('POST', '/api/plan/apply', { changes: el._changes || [] });
+          await changed(result.downstreamWarnings ? '변경을 제안했습니다. 후속 일정을 확인해 주세요.' : '변경 제안을 등록했습니다.'); break;
+        }
         case 'accept': case 'reject': case 'complete': case 'lock':
           await deliveryAction(a, el.dataset.id, el.dataset.revision); break;
         case 'cancel':
@@ -629,6 +790,7 @@
           confirmAction('API 키 폐기', '이 키를 폐기하면 연동 요청이 중단됩니다.', 'revoke-key', { suffix: el.dataset.suffix }); break;
         case 'account': accountModal(); break;
         case 'help': helpModal(); break;
+        case 'install': await installApp(); break;
         case 'auth': authModal(); break;
         case 'auth-tab': authModal(el.dataset.type); setRegisterRole(); break;
         case 'server': serverModal(); break;
@@ -637,6 +799,7 @@
           confirmAction('체험 데이터 초기화', '이 브라우저의 체험 변경사항을 지울까요?', 'reset-demo'); break;
         case 'import': $('#import-file').click(); break;
         case 'confirm-import':
+          if (!await confirmCalendar((importRows || []).map(r => r.date))) break;
           await request('POST', '/api/import', { rows: importRows }); importRows = null; await changed('납품 일정을 가져왔습니다.'); break;
         case 'export': exportCSV(); break;
         case 'template': await template(); break;
@@ -646,8 +809,13 @@
   document.addEventListener('change', async e => {
     const el = e.target;
     try {
-      if (el.id === 'date-picker' && D.dateOK(el.value)) { date = el.value; render(); }
-      if (el.id === 'store-picker') { storeId = el.value; render(); }
+      if (el.id === 'date-picker' && D.dateOK(el.value)) { date = el.value; selectedIds.clear(); render(); }
+      if (el.id === 'store-picker') { storeId = el.value; if (storeId === '*' && viewMode === 'space') viewMode = 'time'; selectedIds.clear(); render(); }
+      if (el.id === 'group-by') { groupBy = el.value; render(); }
+      if (el.dataset.selectId) {
+        if (el.checked) selectedIds.add(el.dataset.selectId); else selectedIds.delete(el.dataset.selectId);
+        const id = el.dataset.selectId; render(); document.querySelector('[data-select-id="' + CSS.escape(id) + '"]')?.focus();
+      }
       if (el.id === 'form-store') updateCategories(el.value);
       if (el.id === 'form-category') {
         const o = view.stores.find(x => x.id === el.dataset.store), c = o?.categories.find(x => x.id === el.value);
@@ -686,12 +854,13 @@
     const submit = f.querySelector('[type=submit]'); if (submit) submit.disabled = true;
     try {
       if (kind === 'add') {
+        if (!await confirmCalendar([fd.date])) return;
         const b = { ...fd, storeId: fd.storeId || selectedStore()?.id, windowStart: D.minute(fd.windowStart), windowEnd: D.minute(fd.windowEnd),
-          start: D.minute(fd.start), duration: Number(fd.duration), amount: Number(fd.amount || 0) };
+          start: D.minute(fd.start), duration: Number(fd.duration), quantity: Number(fd.quantity || 1), amount: Number(fd.amount || 0) };
         await request('POST', '/api/deliveries', b); date = b.date; await changed('납품 제안을 등록했습니다.');
       } else if (kind === 'edit') {
         const b = { ...fd, windowStart: D.minute(fd.windowStart), windowEnd: D.minute(fd.windowEnd),
-          start: D.minute(fd.start), duration: Number(fd.duration), amount: Number(fd.amount || 0), revision: Number(f.dataset.revision) };
+          start: D.minute(fd.start), duration: Number(fd.duration), quantity: Number(fd.quantity || 1), amount: Number(fd.amount || 0), revision: Number(f.dataset.revision) };
         await request('POST', '/api/deliveries/' + f.dataset.id + '/edit', b); await changed('납품 제안을 수정했습니다.');
       } else if (kind === 'layout') {
         const o = f._layout;
@@ -700,8 +869,17 @@
         });
         await request('POST', '/api/settings', o); await changed('자원 배치도를 저장했습니다.');
       } else if (kind === 'propose') {
-        await request('POST', '/api/deliveries/' + f.dataset.id + '/propose', { start: D.minute(fd.start), revision: Number(f.dataset.revision) });
-        await changed('시간 변경을 제안했습니다.');
+        if (!await confirmCalendar([fd.date])) return;
+        const result = await request('POST', '/api/deliveries/' + f.dataset.id + '/propose', { date: fd.date, start: D.minute(fd.start), reason: fd.reason, revision: Number(f.dataset.revision) });
+        await changed(result.downstreamWarnings ? '변경을 제안했습니다. 후속 일정의 순서를 확인해 주세요.' : '일정 변경을 제안했습니다.');
+      } else if (kind === 'comment') {
+        await request('POST', '/api/deliveries/' + f.dataset.id + '/comment', { text: fd.text });
+        await refresh(); render(); toast('댓글을 등록했습니다.');
+      } else if (kind === 'bulk') {
+        const items = view.deliveries.filter(d => selectedIds.has(d.id)).map(d => ({ id: d.id, revision: d.revision }));
+        if (!await confirmCalendar(view.deliveries.filter(d => selectedIds.has(d.id)).map(d => D.addDays(d.date, Number(fd.days))))) return;
+        const result = await request('POST', '/api/deliveries/bulk-propose', { items, days: Number(fd.days), reason: fd.reason });
+        selectedIds.clear(); await changed(result.downstreamWarnings ? '일괄 제안했습니다. 후속 일정을 확인해 주세요.' : '일괄 변경을 제안했습니다.');
       } else if (kind === 'settings') {
         captureSettings(); await request('POST', '/api/settings', settingsDraft); settingsDraft = null; await changed('매장 설정을 저장했습니다.');
       } else if (kind === 'connect') {
@@ -722,19 +900,45 @@
     } catch (err) { error(err); }
     finally { if (submit) submit.disabled = false; }
   });
-  let drag = null, layoutDrag = null;
+  let layoutDrag = null, ganttDrag = null, calendarDrag = '';
+  document.addEventListener('dragstart', e => {
+    const el = e.target.closest('[data-drag-id][draggable="true"]'); if (!el) return;
+    calendarDrag = el.dataset.dragId; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', calendarDrag);
+  });
+  document.addEventListener('dragover', e => {
+    const day = e.target.closest('[data-drop-date]'); if (!day || !calendarDrag) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+  });
+  document.addEventListener('drop', e => {
+    const day = e.target.closest('[data-drop-date]'), d = view.deliveries.find(x => x.id === calendarDrag);
+    if (!day || !d || !calendarDrag) return;
+    e.preventDefault(); if (day.dataset.dropDate !== d.date) propose(d.id, d.start, day.dataset.dropDate); calendarDrag = '';
+  });
+  document.addEventListener('dragend', () => { calendarDrag = ''; });
+  $('#inspector-backdrop').addEventListener('click', closeInspector);
+  document.addEventListener('keydown', e => {
+    if (!inspectorId || $('#dialog').open || $('#calendar-warning').open) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeInspector(); return; }
+    if (e.key !== 'Tab') return;
+    const nodes = [...$('#inspector').querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href]')].filter(x => x.getClientRects().length);
+    if (!nodes.length) return;
+    if (e.shiftKey && document.activeElement === nodes[0]) { e.preventDefault(); nodes.at(-1).focus(); }
+    else if (!e.shiftKey && document.activeElement === nodes.at(-1)) { e.preventDefault(); nodes[0].focus(); }
+  });
   document.addEventListener('pointerdown', e => {
     const zone = e.target.closest('.layout-zone');
     if (zone && e.button === 0) {
       layoutDrag = { zone, pointer: e.pointerId }; zone.setPointerCapture(e.pointerId); return;
     }
-    const el = e.target.closest('.event');
-    if (!el || e.button !== 0) return;
-    if (e.pointerType === 'touch' || getComputedStyle(el).position !== 'absolute') return;
-    const d = view.deliveries.find(x => x.id === el.dataset.id);
-    if (!d || d.locked || ['delivered', 'cancelled'].includes(d.state)) return;
-    drag = { el, d, y: e.clientY, pointer: e.pointerId, scale: Number(el.dataset.scale), originalTop: parseFloat(getComputedStyle(el).top), title: el.getAttribute('title'), moved: false, target: d.start };
-    el.setPointerCapture(e.pointerId);
+    const bar = e.target.closest('.gantt-open');
+    if (bar && e.button === 0 && e.pointerType !== 'touch') {
+      const el = bar.closest('.gantt-event'), d = view.deliveries.find(x => x.id === el.dataset.id);
+      if (!d || d.locked || d.state === 'delivered') return;
+      const track = el.parentElement, bounds = track.getBoundingClientRect();
+      ganttDrag = { el, bar, d, x: e.clientX, pointer: e.pointerId, width: bounds.width, span: Number(el.dataset.span), moved: false, target: d.start,
+        offset: parseFloat(el.style.getPropertyValue('--offset')) };
+      bar.setPointerCapture(e.pointerId); return;
+    }
   });
   document.addEventListener('pointermove', e => {
     if (layoutDrag && layoutDrag.pointer === e.pointerId) {
@@ -745,31 +949,25 @@
       $('#dialog-body [data-x="' + i + '"]').value = x; $('#dialog-body [data-y="' + i + '"]').value = y;
       return;
     }
-    if (!drag || drag.pointer !== e.pointerId) return;
-    const delta = e.clientY - drag.y;
-    if (Math.abs(delta) < 6 && !drag.moved) return;
-    drag.moved = true; drag.el.classList.add('dragging');
-    const o = view.stores.find(x => x.id === drag.d.storeId);
-    const lo = Math.max(o.open, drag.d.windowStart), hi = Math.min(o.close, drag.d.windowEnd) - drag.d.duration;
-    drag.target = Math.max(lo, Math.min(hi, drag.d.start + Math.round(delta / drag.scale / 5) * 5));
-    drag.el.style.setProperty('--event-top', (parseFloat(drag.originalTop) + (drag.target - drag.d.start) * drag.scale) + 'px');
-    drag.el.setAttribute('title', D.time(drag.target) + ' 제안');
-  });
-  function finishDrag(e, cancelled) {
-    if (!drag || drag.pointer !== e.pointerId) return;
-    const x = drag; drag = null;
-    x.el.style.removeProperty('--event-top'); x.el.classList.remove('dragging');
-    if (x.title) x.el.setAttribute('title', x.title); else x.el.removeAttribute('title');
-    if (x.moved) {
-      lastDrag = Date.now();
-      if (!cancelled && x.target !== x.d.start) propose(x.d.id, x.target);
+    if (ganttDrag && ganttDrag.pointer === e.pointerId) {
+      const g = ganttDrag, delta = e.clientX - g.x;
+      if (Math.abs(delta) < 6 && !g.moved) return;
+      g.moved = true; g.el.classList.add('dragging');
+      const o = view.stores.find(x => x.id === g.d.storeId), lo = Math.max(o.open, g.d.windowStart), hi = Math.min(o.close, g.d.windowEnd) - g.d.duration;
+      g.target = Math.max(lo, Math.min(hi, g.d.start + Math.round(delta / g.width * g.span / 5) * 5));
+      g.el.style.setProperty('--offset', (g.offset + (g.target - g.d.start) / g.span * 100) + '%'); return;
     }
+  });
+  function finishGantt(e, cancelled) {
+    if (!ganttDrag || ganttDrag.pointer !== e.pointerId) return;
+    const g = ganttDrag; ganttDrag = null; g.el.style.setProperty('--offset', g.offset + '%'); g.el.classList.remove('dragging');
+    if (g.moved) { lastDrag = Date.now(); if (!cancelled && g.target !== g.d.start) propose(g.d.id, g.target); }
   }
-  document.addEventListener('pointerup', e => { if (layoutDrag?.pointer === e.pointerId) layoutDrag = null; finishDrag(e, false); });
-  document.addEventListener('pointercancel', e => { if (layoutDrag?.pointer === e.pointerId) layoutDrag = null; finishDrag(e, true); });
+  document.addEventListener('pointerup', e => { if (layoutDrag?.pointer === e.pointerId) layoutDrag = null; finishGantt(e, false); });
+  document.addEventListener('pointercancel', e => { if (layoutDrag?.pointer === e.pointerId) layoutDrag = null; finishGantt(e, true); });
   window.addEventListener('storage', async e => {
-    if (mode === 'demo' && e.key === 'brewslot-demo-v1' && !$('#dialog').open) {
-      try { BrewDemo.reload(); await refresh(); if (page !== 'settings') render(); } catch {}
+    if (mode === 'demo' && e.key === 'brewslot-demo-v1' && !$('#dialog').open && !inspectorId) {
+      try { const before = pendingRevisions(); BrewDemo.reload(); await refresh(); if (page !== 'settings') render(); notifyIncoming(before); } catch {}
     }
   });
   async function init() {
@@ -782,8 +980,13 @@
   setInterval(async () => {
     if (mode !== 'live' || document.hidden || $('#dialog').open || page === 'settings') return;
     try {
-      const previous = lastSnapshot; await refresh();
-      if (previous !== lastSnapshot) render();
+      const previous = lastSnapshot, before = pendingRevisions(); await refresh();
+      if (previous !== lastSnapshot) {
+        const draft = inspectorId && $('#inspector [name="text"]')?.value;
+        if (!draft) render();
+        else toast('새 일정 정보가 있습니다. 상세 패널을 새로고침해 주세요.');
+        notifyIncoming(before);
+      }
     } catch { /* Keep the last view while the server is unavailable. */ }
   }, 15000);
   init().catch(error);

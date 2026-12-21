@@ -1,8 +1,8 @@
 /* Shared scheduling and workflow rules. The server is the authority in live mode. */
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.BrewDomain = factory();
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./holiday-data.js'));
+  else root.BrewDomain = factory(root.BrewHolidays);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (holidays) {
   'use strict';
   const uid = () => globalThis.crypto.randomUUID();
   const fail = (message, status = 400) => { const e = new Error(message); e.status = status; throw e; };
@@ -17,6 +17,14 @@
     return p.year + '-' + p.month + '-' + p.day;
   };
   const addDays = (d, n) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+  function calendarWarnings(day) {
+    if (!dateOK(day)) return [];
+    const result = [], weekday = new Date(day + 'T12:00:00Z').getUTCDay();
+    if (weekday === 0 || weekday === 6) result.push('주말');
+    if (holidays.dates[day]) result.push(holidays.dates[day]);
+    else if (!holidays.years.includes(Number(day.slice(0, 4)))) result.push('해당 연도 공휴일 정보 확인 필요');
+    return result;
+  }
   const time = m => m == null ? '미배치' : String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
   const minute = s => { const a = /^(\d{2}):(\d{2})$/.exec(s || ''); return a && +a[1] < 24 && +a[2] < 60 ? +a[1] * 60 + +a[2] : null; };
   const defaults = () => {
@@ -37,11 +45,12 @@
   const orgFor = (s, id) => s.orgs.find(o => o.id === id) || fail('매장을 찾을 수 없습니다.', 404);
   const userFor = (s, id) => s.users.find(u => u.id === id) || fail('로그인이 필요합니다.', 401);
   const linked = (s, a, b) => s.links.some(l => l.storeId === a && l.supplierId === b);
-  const audit = (s, u, action, id) => {
-    s.audit.push({ id: uid(), actorId: u.id, orgId: u.orgId, action, targetId: id, at: new Date().toISOString() });
+  const audit = (s, u, action, id, detail = {}) => {
+    s.audit.push({ id: uid(), actorId: u.id, orgId: u.orgId, action, targetId: id, at: new Date().toISOString(), ...detail });
     if (s.audit.length > 10000) s.audit.splice(0, s.audit.length - 10000);
   };
-  const publicOrg = o => ({ id: o.id, kind: o.kind, name: o.name, open: o.open, close: o.close, resources: o.resources, categories: o.categories });
+  const publicOrg = o => ({ id: o.id, kind: o.kind, name: o.name, open: o.open, close: o.close, resources: o.resources, categories: o.categories,
+    closedWeekdays: o.closedWeekdays || [], closedDates: o.closedDates || [] });
   const publicUser = u => ({ id: u.id, name: u.name, role: u.role, orgId: u.orgId, email: u.email });
   function register(s, b, passwordHash) {
     const email = clean(b.email, 254).toLowerCase(), name = clean(b.name, 50);
@@ -71,18 +80,42 @@
     const storeIds = side(u) === 'store' ? [u.orgId] : s.links.filter(l => l.supplierId === u.orgId).map(l => l.storeId);
     const stores = s.orgs.filter(o => storeIds.includes(o.id)).map(publicOrg);
     const suppliers = side(u) === 'store' ? s.orgs.filter(o => o.kind === 'supplier' && linked(s, u.orgId, o.id)).map(o => ({ id: o.id, name: o.name })) : [];
-    const deliveries = s.deliveries.filter(d => storeIds.includes(d.storeId) && (side(u) === 'store' || d.supplierId === u.orgId));
-    const busy = side(u) === 'supplier' ? s.deliveries.filter(d => storeIds.includes(d.storeId) && d.supplierId !== u.orgId && d.confirmedStart != null && ['confirmed', 'pending', 'delivered'].includes(d.state)).map(d => ({ id: d.id, storeId: d.storeId, date: d.date, start: d.confirmedStart, duration: d.duration, req: d.req })) : [];
+    const deliveries = s.deliveries.filter(d => storeIds.includes(d.storeId) && (side(u) === 'store' || d.supplierId === u.orgId))
+      .map(d => ({ ...d, history: s.audit.filter(a => a.targetId === d.id).map(a => ({ id: a.id, action: a.action, at: a.at,
+        actor: s.users.find(x => x.id === a.actorId)?.name || '담당자', reason: a.reason || '', from: a.from, to: a.to })) }));
+    const busy = side(u) === 'supplier' ? s.deliveries.filter(d => storeIds.includes(d.storeId) && d.supplierId !== u.orgId && d.confirmedStart != null && ['confirmed', 'pending', 'delivered'].includes(d.state)).map(d => ({ id: d.id, storeId: d.storeId, date: d.confirmedDate || d.date, start: d.confirmedStart, duration: d.duration, req: d.req })) : [];
     const history = side(u) === 'store' ? s.audit.filter(a => a.orgId === u.orgId).slice(-40).reverse().map(a => ({ action: a.action, targetId: a.targetId, at: a.at })) : [];
     return { user: publicUser(u), org: publicOrg(mine), stores, suppliers, deliveries, busy, history };
   }
   function validateSlot(d, o) {
     if (!dateOK(d.date)) fail('날짜를 확인해 주세요.');
+    if ((o.closedDates || []).includes(d.date) || (o.closedWeekdays || []).includes(new Date(d.date + 'T12:00:00Z').getUTCDay()))
+      fail('매장 휴무일에는 입고를 배정할 수 없습니다.', 409);
     integer(d.windowStart, 0, 1439, '가능 시작'); integer(d.windowEnd, 1, 1440, '가능 종료');
     integer(d.duration, 5, 240, '작업 시간');
     integer(d.start, 0, 1439, '입고 시작');
     if (d.windowEnd - d.windowStart < d.duration || d.start < d.windowStart || d.start + d.duration > d.windowEnd) fail('가능 시간 안에 작업 전체가 들어가야 합니다.');
     if (d.start < o.open || d.start + d.duration > o.close) fail('매장 수령 가능 시간 안에 배치해 주세요.');
+  }
+  const slot = (date, start) => ({ date, start });
+  const confirmedSlot = d => d.confirmedStart == null ? null : slot(d.confirmedDate || d.date, d.confirmedStart);
+  const slotNumber = x => Date.parse(x.date + 'T00:00:00Z') / 60000 + x.start;
+  function predecessorCheck(s, d, proposed, strict = false) {
+    if (!d.dependsOn) return;
+    const seen = new Set([d.id]); let link = d.dependsOn;
+    while (link) {
+      if (seen.has(link)) fail('선행 일정이 순환할 수 없습니다.');
+      seen.add(link); link = s.deliveries.find(x => x.id === link && x.storeId === d.storeId)?.dependsOn;
+    }
+    const prev = s.deliveries.find(x => x.id === d.dependsOn && x.storeId === d.storeId && x.state !== 'cancelled');
+    if (!prev) fail('선행 일정이 없거나 취소됐습니다.', 409);
+    const p = confirmedSlot(prev) || slot(prev.date, prev.start);
+    if (slotNumber(proposed) < slotNumber(p) + prev.duration) fail('선행 일정이 끝난 뒤로 배정해 주세요.', 409);
+    if (strict && prev.confirmedStart == null) fail('선행 일정이 먼저 확정되어야 합니다.', 409);
+  }
+  function downstreamWarnings(s, d, proposed) {
+    return s.deliveries.filter(x => x.dependsOn === d.id && x.state !== 'cancelled')
+      .filter(x => slotNumber(confirmedSlot(x) || slot(x.date, x.start)) < slotNumber(proposed) + d.duration);
   }
   function fits(start, duration, req, resources, blocks) {
     if (start == null) return false;
@@ -108,7 +141,7 @@
     const active = ds.filter(d => d.state !== 'cancelled');
     const result = {};
     for (const d of active) {
-      const blocks = active.filter(x => x.id !== d.id).map(x => ({ start: x.start, duration: x.duration, req: x.req })).concat(extra);
+      const blocks = active.filter(x => x.id !== d.id).map(x => ({ start: x.start, duration: x.duration, req: x.req })).concat(extra.filter(x => x.id !== d.id));
       result[d.id] = !fits(d.start, d.duration, d.req, o.resources, blocks);
     }
     return result;
@@ -168,7 +201,11 @@
       return { id: clean(c.id, 80) || uid(), name: clean(c.name, 40), duration: integer(c.duration, 5, 240, '기본 작업 시간'), req };
     });
     if (new Set(categories.map(c => c.id)).size !== categories.length) fail('품목 유형 식별자가 중복됩니다.');
-    return { ...o, name, open, close, resources, categories };
+    if (b.closedWeekdays != null && !Array.isArray(b.closedWeekdays)) fail('휴무 요일을 확인해 주세요.');
+    const closedWeekdays = b.closedWeekdays == null ? (o.closedWeekdays || []) : b.closedWeekdays.map(x => integer(x, 0, 6, '휴무 요일'));
+    const closedDates = b.closedDates == null ? (o.closedDates || []) : b.closedDates;
+    if (!Array.isArray(closedDates) || closedDates.length > 100 || closedDates.some(x => !dateOK(x))) fail('휴무일 날짜를 확인해 주세요.');
+    return { ...o, name, open, close, resources, categories, closedWeekdays: [...new Set(closedWeekdays)], closedDates: [...new Set(closedDates)] };
   }
   function execute(s, actorId, method, path, b = {}) {
     const u = userFor(s, actorId), me = orgFor(s, u.orgId), mySide = side(u);
@@ -195,8 +232,11 @@
       if (s.deliveries.some(d => d.storeId === me.id && d.state !== 'cancelled' && updated.resources.some(r => (d.req[r.id] || 0) > r.capacity))) fail('기존 일정의 필요 수량보다 자원 수용량을 줄일 수 없습니다.');
       const confirmed = s.deliveries.filter(d => d.storeId === me.id && d.confirmedStart != null && d.state !== 'cancelled');
       for (const d of confirmed) {
+        const day = d.confirmedDate || d.date;
+        if (updated.closedDates.includes(day) || updated.closedWeekdays.includes(new Date(day + 'T12:00:00Z').getUTCDay()))
+          fail('기존 확정 일정이 있는 날짜는 휴무일로 지정할 수 없습니다.');
         if (d.confirmedStart < updated.open || d.confirmedStart + d.duration > updated.close ||
-          !fits(d.confirmedStart, d.duration, d.req, updated.resources, confirmed.filter(x => x.id !== d.id && x.date === d.date).map(x => ({ start: x.confirmedStart, duration: x.duration, req: x.req }))))
+          !fits(d.confirmedStart, d.duration, d.req, updated.resources, confirmed.filter(x => x.id !== d.id && (x.confirmedDate || x.date) === (d.confirmedDate || d.date)).map(x => ({ start: x.confirmedStart, duration: x.duration, req: x.req }))))
           fail('변경한 설정이 기존 확정 일정과 충돌합니다.');
       }
       s.orgs[s.orgs.indexOf(me)] = updated; audit(s, u, '매장 설정 변경', me.id); return { ok: true };
@@ -216,13 +256,17 @@
         windowEnd: integer(b.windowEnd, 1, 1440, '가능 종료'), duration: integer(b.duration, 5, 240, '작업 시간'),
         start: integer(b.start, 0, 1439, '입고 시작'), req: { ...cat.req }, confirmedStart: null,
         state: 'pending', pendingBy: mySide, locked: false, revision: 1,
+        quantity: integer(b.quantity ?? 1, 1, 100000, '포장 수량'),
         amount: integer(b.amount || 0, 0, 1000000000, '거래 금액'), notes: clean(b.notes, 500),
+        assignee: clean(b.assignee, 50), dependsOn: clean(b.dependsOn, 80) || null, comments: [],
         externalId: clean(b.externalId, 100) || null, updatedAt: new Date().toISOString()
       };
       validateSlot(d, o);
+      if (d.dependsOn && mySide === 'supplier' && !s.deliveries.some(x => x.id === d.dependsOn && x.supplierId === me.id)) fail('접근할 수 없는 선행 일정입니다.', 403);
+      predecessorCheck(s, d, slot(d.date, d.start));
       if (s.deliveries.filter(x => x.storeId === storeId && x.date === d.date && x.state !== 'cancelled').length >= 40) fail('하루 최대 40건까지 등록할 수 있습니다.');
       if (d.externalId && supplierId && s.deliveries.some(x => x.storeId === storeId && x.supplierId === supplierId && x.externalId === d.externalId)) fail('이미 등록된 외부 식별자입니다.', 409);
-      s.deliveries.push(d); audit(s, u, '납품 제안 등록', d.id); return { id: d.id };
+      s.deliveries.push(d); audit(s, u, '납품 제안 등록', d.id, { to: slot(d.date, d.start) }); return { id: d.id, calendarWarnings: calendarWarnings(d.date) };
     }
     if (method === 'POST' && path === '/api/plan') {
       if (mySide !== 'store') fail('매장에서만 전체 일정을 배치할 수 있습니다.', 403);
@@ -237,14 +281,55 @@
         const start = integer(c.to, 0, 1439, '입고 시작'); validateSlot({ ...d, start }, me); return { d, start };
       });
       if (new Set(changes.map(x => x.d.id)).size !== changes.length) fail('중복 일정입니다.');
-      for (const x of changes) { x.d.start = x.start; x.d.state = 'pending'; x.d.pendingBy = 'store'; x.d.revision++; x.d.updatedAt = new Date().toISOString(); audit(s, u, '배치 변경 제안', x.d.id); }
-      return { ok: true };
+      const projected = { ...s, deliveries: s.deliveries.map(d => {
+        const change = changes.find(x => x.d.id === d.id);
+        return change ? { ...d, start: change.start, confirmedStart: null, confirmedDate: null } : d;
+      }) };
+      for (const x of changes) predecessorCheck(projected, x.d, slot(x.d.date, x.start));
+      const downstreamCount = changes.reduce((n, x) => n + downstreamWarnings(projected, x.d, slot(x.d.date, x.start)).length, 0);
+      for (const x of changes) {
+        const from = slot(x.d.date, x.d.start); x.d.start = x.start; x.d.state = 'pending'; x.d.pendingBy = 'store'; x.d.revision++; x.d.updatedAt = new Date().toISOString();
+        audit(s, u, '배치 변경 제안', x.d.id, { reason: '자원 겹침 자동 배치', from, to: slot(x.d.date, x.start) });
+      }
+      return { ok: true, downstreamWarnings: downstreamCount };
     }
-    const m = /^\/api\/deliveries\/([^/]+)\/(propose|respond|complete|cancel|lock|edit)$/.exec(path);
+    if (method === 'POST' && path === '/api/deliveries/bulk-propose') {
+      if (!Array.isArray(b.items) || !b.items.length || b.items.length > 40 || new Set(b.items.map(x => x.id)).size !== b.items.length) fail('일괄 일정 선택을 확인해 주세요.');
+      const days = integer(b.days, -30, 30, '이동 일수'), reason = clean(b.reason, 500);
+      if (!days || !reason) fail('이동 일수와 변경 사유를 입력해 주세요.');
+      const changes = b.items.map(x => {
+        const d = s.deliveries.find(y => y.id === x.id);
+        if (!d || (mySide === 'store' ? d.storeId !== me.id : d.supplierId !== me.id)) fail('접근 권한이 없습니다.', 403);
+        if (d.locked || ['cancelled', 'delivered'].includes(d.state) || d.revision !== Number(x.revision)) fail('고정되었거나 변경된 일정입니다. 다시 확인해 주세요.', 409);
+        const date = addDays(d.date, days), o = orgFor(s, d.storeId);
+        validateSlot({ ...d, date }, o);
+        return { d, date };
+      });
+      const projected = { ...s, deliveries: s.deliveries.map(d => {
+        const change = changes.find(x => x.d.id === d.id);
+        return change ? { ...d, date: change.date, confirmedStart: null, confirmedDate: null } : d;
+      }) };
+      for (const { d, date } of changes) predecessorCheck(projected, d, slot(date, d.start));
+      const warnings = changes.reduce((n, x) => n + downstreamWarnings(projected, x.d, slot(x.date, x.d.start)).length, 0);
+      for (const { d, date } of changes) {
+        const from = slot(d.date, d.start); if (d.confirmedStart != null && !d.confirmedDate) d.confirmedDate = d.date;
+        d.date = date; d.state = 'pending'; d.pendingBy = mySide; d.revision++; d.updatedAt = new Date().toISOString();
+        audit(s, u, '일괄 변경 제안', d.id, { reason, from, to: slot(date, d.start) });
+      }
+      return { count: changes.length, downstreamWarnings: warnings,
+        calendarWarnings: [...new Set(changes.map(x => x.date))].map(date => ({ date, warnings: calendarWarnings(date) })).filter(x => x.warnings.length) };
+    }
+    const m = /^\/api\/deliveries\/([^/]+)\/(propose|respond|complete|cancel|lock|edit|comment)$/.exec(path);
     if (method === 'POST' && m) {
       const d = s.deliveries.find(x => x.id === m[1]);
       if (!d) fail('일정을 찾을 수 없습니다.', 404);
       if ((mySide === 'store' && d.storeId !== me.id) || (mySide === 'supplier' && d.supplierId !== me.id)) fail('접근 권한이 없습니다.', 403);
+      if (m[2] === 'comment') {
+        const text = clean(b.text, 2000); if (!text) fail('댓글을 입력해 주세요.');
+        d.comments ||= []; if (d.comments.length >= 200) fail('댓글은 200개까지 작성할 수 있습니다.');
+        d.comments.push({ id: uid(), actor: u.name, at: new Date().toISOString(), text });
+        audit(s, u, '댓글 작성', d.id); return { ok: true };
+      }
       if (d.revision !== Number(b.revision)) fail('다른 사용자가 일정을 변경했습니다. 새로고침해 주세요.', 409);
       const o = orgFor(s, d.storeId), action = m[2];
       if (['cancelled', 'delivered'].includes(d.state)) fail('종료된 일정은 변경할 수 없습니다.');
@@ -256,24 +341,35 @@
         const next = { ...d, item: clean(b.item, 80), categoryId: cat.id, req: { ...cat.req },
           windowStart: integer(b.windowStart, 0, 1439, '가능 시작'), windowEnd: integer(b.windowEnd, 1, 1440, '가능 종료'),
           duration: integer(b.duration, 5, 240, '작업 시간'), start: integer(b.start, 0, 1439, '입고 시작'),
-          amount: integer(b.amount || 0, 0, 1000000000, '거래 금액'), notes: clean(b.notes, 500) };
-        validateSlot(next, o); Object.assign(d, next); audit(s, u, '납품 제안 수정', d.id);
+          quantity: integer(b.quantity ?? d.quantity ?? 1, 1, 100000, '포장 수량'),
+          amount: integer(b.amount || 0, 0, 1000000000, '거래 금액'), notes: clean(b.notes, 500), assignee: clean(b.assignee, 50),
+          dependsOn: b.dependsOn == null ? d.dependsOn : clean(b.dependsOn, 80) || null };
+        if (next.dependsOn && mySide === 'supplier' && !s.deliveries.some(x => x.id === next.dependsOn && x.supplierId === me.id)) fail('접근할 수 없는 선행 일정입니다.', 403);
+        validateSlot(next, o); predecessorCheck(s, next, slot(next.date, next.start)); Object.assign(d, next); audit(s, u, '납품 제안 수정', d.id);
       } else if (action === 'propose') {
-        const start = integer(b.start, 0, 1439, '입고 시작'); validateSlot({ ...d, start }, o);
-        d.start = start; d.state = 'pending'; d.pendingBy = mySide; audit(s, u, '시간 변경 제안', d.id);
+        const start = integer(b.start, 0, 1439, '입고 시작'), date = b.date || d.date, reason = clean(b.reason, 500);
+        if (!reason) fail('변경 사유를 입력해 주세요.');
+        validateSlot({ ...d, date, start }, o); predecessorCheck(s, d, slot(date, start));
+        const from = slot(d.date, d.start), to = slot(date, start), warnings = downstreamWarnings(s, d, to).length;
+        if (d.confirmedStart != null && !d.confirmedDate) d.confirmedDate = d.date;
+        d.date = date; d.start = start; d.state = 'pending'; d.pendingBy = mySide; audit(s, u, '일정 변경 제안', d.id, { reason, from, to });
+        d.revision++; d.updatedAt = new Date().toISOString(); return { ok: true, downstreamWarnings: warnings, calendarWarnings: calendarWarnings(date) };
       } else if (action === 'respond') {
         const manual = !d.supplierId && mySide === 'store';
         if (d.state !== 'pending' || (d.pendingBy === mySide && !manual)) fail('상대방의 확인이 필요한 제안입니다.', 403);
         if (b.action === 'accept') {
           validateSlot(d, o);
-          const blocks = s.deliveries.filter(x => x.id !== d.id && x.storeId === d.storeId && x.date === d.date && x.state !== 'cancelled' && x.confirmedStart != null)
+          predecessorCheck(s, d, slot(d.date, d.start), true);
+          if (downstreamWarnings(s, d, slot(d.date, d.start)).some(x => x.confirmedStart != null)) fail('후속 확정 일정과 충돌합니다. 후속 일정을 먼저 조정해 주세요.', 409);
+          const blocks = s.deliveries.filter(x => x.id !== d.id && x.storeId === d.storeId && (x.confirmedDate || x.date) === d.date && x.state !== 'cancelled' && x.confirmedStart != null)
             .map(x => ({ start: x.confirmedStart, duration: x.duration, req: x.req }));
           if (!fits(d.start, d.duration, d.req, o.resources, blocks)) fail('확정된 다른 일정과 자원이 겹칩니다. 시간을 조정해 주세요.', 409);
-          d.confirmedStart = d.start; d.state = 'confirmed'; d.pendingBy = null; audit(s, u, manual ? '외부 확인 후 확정' : '제안 수락', d.id);
+          const from = confirmedSlot(d); d.confirmedStart = d.start; d.confirmedDate = d.date; d.state = 'confirmed'; d.pendingBy = null;
+          audit(s, u, manual ? '외부 확인 후 확정' : '제안 승인', d.id, { from, to: slot(d.date, d.start) });
         } else if (b.action === 'reject') {
-          if (d.confirmedStart != null) { d.start = d.confirmedStart; d.state = 'confirmed'; }
+          if (d.confirmedStart != null) { d.start = d.confirmedStart; d.date = d.confirmedDate || d.date; d.state = 'confirmed'; }
           else d.state = 'cancelled';
-          d.pendingBy = null; audit(s, u, '제안 거절', d.id);
+          d.pendingBy = null; audit(s, u, '제안 반려', d.id);
         } else fail('응답 유형을 확인해 주세요.');
       } else if (action === 'complete') {
         if (mySide !== 'store' || d.state !== 'confirmed') fail('확정된 일정만 매장에서 완료할 수 있습니다.', 403);
@@ -292,27 +388,41 @@
   function demo() {
     const s = empty(), store = { id: uid(), kind: 'store', name: '모퉁이 카페', ...defaults() };
     const a = { id: uid(), kind: 'supplier', name: '온유 로스터스' }, b = { id: uid(), kind: 'supplier', name: '새벽 목장' };
-    s.orgs.push(store, a, b);
+    const branch = { id: uid(), kind: 'store', name: '모퉁이 카페 서촌점', ...defaults() };
+    s.orgs.push(store, a, b, branch);
     const users = [
       { id: uid(), role: 'owner', orgId: store.id, name: '매장 관리자', email: 'store@example.invalid' },
       { id: uid(), role: 'supplier', orgId: a.id, name: '납품 담당자', email: 'supplier@example.invalid' }
     ];
-    s.users.push(...users); s.links.push({ storeId: store.id, supplierId: a.id }, { storeId: store.id, supplierId: b.id });
+    s.users.push(...users); s.links.push({ storeId: store.id, supplierId: a.id }, { storeId: store.id, supplierId: b.id }, { storeId: branch.id, supplierId: a.id });
     const date = seoulDate();
-    function seed(item, catIndex, supplier, start, ws, we, duration, confirmed) {
+    function seed(item, catIndex, supplier, start, ws, we, duration, confirmed, extra = {}) {
       const c = store.categories[catIndex];
-      s.deliveries.push({ id: uid(), storeId: store.id, supplierId: supplier && supplier.id || null,
+      const d = { id: uid(), storeId: store.id, supplierId: supplier && supplier.id || null,
         supplierName: supplier ? supplier.name : '동네 베이커리', item, categoryId: c.id, date, windowStart: ws, windowEnd: we,
-        duration, start, req: { ...c.req }, confirmedStart: confirmed ? start : null,
+        duration, start, req: { ...c.req }, confirmedStart: confirmed ? start : null, confirmedDate: confirmed ? date : null,
+        assignee: '', dependsOn: null, comments: [],
         state: confirmed ? 'confirmed' : 'pending', pendingBy: confirmed ? null : 'store',
-        locked: confirmed, revision: 1, amount: 0, notes: '', externalId: null, updatedAt: new Date().toISOString() });
+        locked: confirmed, revision: 1, quantity: 1, amount: 0, notes: '', externalId: null, updatedAt: new Date().toISOString(), ...extra };
+      s.deliveries.push(d); return d;
     }
-    seed('우유·유제품', 0, b, 480, 480, 550, 25, true);
-    seed('원두 정기 납품', 1, a, 490, 490, 540, 20, false);
-    seed('베이커리 재료', 1, null, 550, 540, 610, 20, true);
-    seed('냉동 베리', 2, null, 620, 600, 680, 25, false);
+    const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Seoul', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(new Date());
+    const now = minute(clock), base = Math.max(480, Math.min(930, Math.floor(now / 5) * 5 - 35));
+    const milk = seed('우유·유제품', 0, b, base, base, base + 70, 25, true,
+      { assignee: '김서윤', quantity: 8, ...(now >= base + 25 ? { state: 'delivered' } : {}) });
+    seed('원두 정기 납품', 1, a, base + 10, base + 10, base + 60, 20, false, { assignee: '박지호', quantity: 3 });
+    seed('베이커리 재료', 1, null, base + 55, base + 45, base + 105, 20, true, { assignee: '김서윤', quantity: 6 });
+    seed('냉동 베리', 2, b, base + 105, base + 90, base + 145, 25, false,
+      { assignee: '이수민', quantity: 4, confirmedStart: base + 100, confirmedDate: date, pendingBy: 'supplier' });
+    const tomorrow = addDays(date, 1);
+    const next = seed('원두 추가 납품', 1, a, 540, 510, 630, 20, true, { date: tomorrow, confirmedDate: tomorrow, assignee: '박지호', locked: false });
+    seed('원두 검수 후 진열', 1, a, 570, 550, 660, 15, false, { date: tomorrow, assignee: '김서윤', dependsOn: next.id });
+    seed('유제품 보충', 0, b, 600, 570, 690, 25, true, { date: addDays(date, 3), confirmedDate: addDays(date, 3), assignee: '이수민', locked: false });
+    seed('서촌점 원두 납품', 1, a, base + 60, base + 45, base + 115, 20, true,
+      { storeId: branch.id, categoryId: branch.categories[1].id, req: { ...branch.categories[1].req }, assignee: '정하린', locked: false });
+    for (const d of s.deliveries) audit(s, users[0], '체험 일정 등록', d.id, { to: slot(d.date, d.start) });
     return { state: s, actors: { store: users[0].id, supplier: users[1].id } };
   }
-  return { uid, fail, clean, dateOK, seoulDate, addDays, time, minute, defaults, empty, register, publicUser, view, execute,
-    fits, effective, proposedIssues, candidateTimes, plan, validateSlot, demo };
+  return { uid, fail, clean, dateOK, seoulDate, addDays, calendarWarnings, time, minute, defaults, empty, register, publicUser, view, execute,
+    fits, effective, proposedIssues, candidateTimes, plan, validateSlot, confirmedSlot, downstreamWarnings, demo };
 });

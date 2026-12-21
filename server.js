@@ -82,7 +82,7 @@ async function body(req) {
     return value;
   } catch (e) { if (e.status) throw e; D.fail('JSON 형식을 확인해 주세요.'); }
 }
-const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+const mime = { '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8' };
 const root = path.join(__dirname, 'public');
 function staticFile(req, res, pathname) {

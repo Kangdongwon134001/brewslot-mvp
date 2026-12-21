@@ -13,12 +13,19 @@
 | `POST /api/connect` | 납품업체가 `code`로 매장에 연결합니다. |
 | `POST /api/deliveries` | 납품 제안을 등록합니다. 매장과 업체 권한에 따라 연결 대상을 확인합니다. |
 | `POST /api/deliveries/{id}/respond` | `revision`과 `action`의 `accept` 또는 `reject`를 전달합니다. |
-| `POST /api/deliveries/{id}/propose` | `revision`과 분 단위 `start`로 변경을 제안합니다. |
+| `POST /api/deliveries/{id}/propose` | `revision`, `date`, 분 단위 `start`, `reason`으로 변경을 제안합니다. 후속 일정 경고 수를 반환합니다. |
+| `POST /api/deliveries/{id}/comment` | `text`로 해당 일정에 댓글을 남깁니다. 연결된 매장과 업체만 접근할 수 있습니다. |
+| `POST /api/deliveries/bulk-propose` | `items`의 `id`, `revision`과 이동할 `days`, `reason`으로 일괄 변경을 제안합니다. 한 건이라도 검증에 실패하면 전체를 취소합니다. |
+| `POST /api/settings` | 매장 설정과 `closedWeekdays`(일요일 0), `closedDates`(YYYY-MM-DD)를 저장합니다. |
 | `POST /api/plan` | 매장에서 날짜 `date`의 자동 배치안을 조회합니다. |
 | `POST /api/plan/apply` | 조회한 `changes`를 변경 제안으로 등록합니다. |
 | `POST /api/import` | 매장에서 `rows` 1~40개를 한 번에 등록합니다. 오류가 있으면 전체를 취소합니다. |
 
 시간 값은 서울 기준 하루 0시부터의 분입니다. `2026-12-23`의 09:00은 `540`입니다. 화면이 표시하는 날짜는 서울 시간대로 계산합니다. `revision`이 오래되었으면 새 상태를 조회한 뒤 다시 시도하세요.
+
+납품 등록과 수정의 `quantity`는 매장에서 정한 포장 단위의 개수입니다. 생략하면 1개로 처리하며 운영 현황은 이 수량을 합산합니다.
+
+등록·변경 응답의 `calendarWarnings`는 주말, 공휴일 또는 공휴일 자료가 없는 연도를 안내합니다. 실제 배정 허용 여부는 매장의 휴무 설정을 기준으로 서버에서 검사합니다. 공휴일 참고 자료의 범위와 갱신 방법은 README를 참고하세요.
 
 ## 납품업체 시스템 연동
 
@@ -37,6 +44,7 @@
   "windowEnd": 630,
   "start": 550,
   "duration": 20,
+  "quantity": 2,
   "amount": 100000,
   "notes": "후문 수령"
 }

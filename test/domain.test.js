@@ -27,6 +27,10 @@ test('dates, windows and operating hours are validated', () => {
   assert.throws(() => D.validateSlot({ ...body, start: 590 }, org));
   assert.throws(() => D.validateSlot({ ...body, start: 470 }, org));
   assert.doesNotThrow(() => D.validateSlot(body, org));
+  assert.deepEqual(D.calendarWarnings('2026-12-25'), ['기독탄신일']);
+  assert.ok(D.calendarWarnings('2027-02-07').includes('주말'));
+  assert.ok(D.calendarWarnings('2028-03-02').some(x => x.includes('확인 필요')));
+  assert.deepEqual(D.calendarWarnings('2027-03-03'), []);
 });
 test('planning respects locks and produces feasible proposals', () => {
   const { state, org, body, run, owner } = setup();
@@ -56,10 +60,41 @@ test('pending edits and rejected reschedules preserve the confirmed slot', () =>
   run(supplier, '/api/deliveries/' + id + '/edit', { ...body, item: '원두 2박스', revision: 1 });
   assert.throws(() => run(owner, '/api/deliveries/' + id + '/edit', { ...body, revision: 2 }), e => e.status === 403);
   run(owner, '/api/deliveries/' + id + '/respond', { revision: 2, action: 'accept' });
-  run(supplier, '/api/deliveries/' + id + '/propose', { revision: 3, start: 520 });
+  run(supplier, '/api/deliveries/' + id + '/propose', { revision: 3, start: 520, reason: '차량 출발 지연' });
   run(owner, '/api/deliveries/' + id + '/respond', { revision: 4, action: 'reject' });
   const d = state.deliveries.find(x => x.id === id);
   assert.equal(d.start, 480); assert.equal(d.state, 'confirmed'); assert.equal(d.item, '원두 2박스');
+});
+
+test('date proposals preserve confirmed slots and record actor, reason and comments', () => {
+  const { state, owner, supplier, body, run } = setup();
+  assert.throws(() => run(supplier, '/api/deliveries', { ...body, quantity: 0 }), /포장 수량/);
+  const id = run(supplier, '/api/deliveries', { ...body, quantity: 12 }).id;
+  run(owner, '/api/deliveries/' + id + '/respond', { revision: 1, action: 'accept' });
+  assert.throws(() => run(supplier, '/api/deliveries/' + id + '/propose', { revision: 2, start: 500 }), /사유/);
+  run(supplier, '/api/deliveries/' + id + '/propose', { revision: 2, date: '2026-12-24', start: 500, reason: '자재 수급 지연' });
+  run(owner, '/api/deliveries/' + id + '/comment', { text: '확인했습니다.' });
+  const v = D.view(state, state.users.find(u => u.id === owner.id)).deliveries[0];
+  assert.equal(v.quantity, 12);
+  assert.equal(v.confirmedDate, '2026-12-23'); assert.equal(v.date, '2026-12-24');
+  assert.equal(v.history.at(-2).reason, '자재 수급 지연'); assert.equal(v.history.at(-2).actor, '담당자');
+  assert.equal(v.comments[0].text, '확인했습니다.');
+  run(owner, '/api/deliveries/' + id + '/respond', { revision: 3, action: 'reject' });
+  assert.equal(state.deliveries[0].date, '2026-12-23'); assert.equal(state.deliveries[0].start, 480);
+});
+
+test('closures, dependencies and atomic bulk proposals are enforced', () => {
+  const { state, owner, supplier, org, body, run } = setup();
+  run(owner, '/api/settings', { ...org, closedDates: ['2026-12-24'], closedWeekdays: [] });
+  assert.throws(() => run(supplier, '/api/deliveries', { ...body, date: '2026-12-24' }), /휴무일/);
+  const first = run(supplier, '/api/deliveries', body).id;
+  const second = run(supplier, '/api/deliveries', { ...body, item: '진열', start: 510, dependsOn: first }).id;
+  assert.throws(() => run(supplier, '/api/deliveries/' + second + '/propose', { revision: 1, start: 490, reason: '순서 변경' }), /선행 일정/);
+  assert.throws(() => run(supplier, '/api/deliveries/bulk-propose', { items: [{ id: first, revision: 1 }], days: 1, reason: '지연' }), /휴무일/);
+  assert.equal(state.deliveries[0].date, '2026-12-23');
+  const result = run(supplier, '/api/deliveries/bulk-propose', { items: [{ id: first, revision: 1 }], days: 2, reason: '지연' });
+  assert.equal(result.count, 1); assert.equal(state.deliveries[0].date, '2026-12-25');
+  assert.equal(D.downstreamWarnings(state, state.deliveries[0], { date: '2026-12-25', start: 480 }).length, 1);
 });
 test('invites are one-use and supplier views hide other suppliers', () => {
   const { state, owner, supplier, body, run } = setup();

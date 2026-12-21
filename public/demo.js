@@ -6,7 +6,13 @@
     if (cache) return cache;
     try {
       const v = JSON.parse(localStorage.getItem(KEY));
-      if (v?.state?.version === 1 && v.actors?.store && v.actors?.supplier) return cache = v;
+      if (v?.state?.version === 1 && v.actors?.store && v.actors?.supplier) {
+        const names = ['우유·유제품', '원두 정기 납품', '베이커리 재료', '냉동 베리'];
+        if (!v.state.audit.length && v.state.deliveries.length === 4 && names.every((n, i) => v.state.deliveries[i].item === n)) {
+          cache = BrewDomain.demo(); save(); return cache;
+        }
+        return cache = v;
+      }
     } catch {}
     cache = BrewDomain.demo(); save(); return cache;
   }
