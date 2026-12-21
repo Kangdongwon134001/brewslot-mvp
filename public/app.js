@@ -66,7 +66,7 @@
   function header() {
     const items = navItems();
     if (!items.some(x => x[0] === page)) page = 'schedule';
-    $('#navigation').innerHTML = items.map(([id, name, ico]) => '<button class="nav-button ' + (page === id ? 'active' : '') + '" data-action="nav" data-page="' + id + '" ' + (page === id ? 'aria-current="page"' : '') + '>' + icon(ico) + esc(name) + '</button>').join('');
+    $('#navigation').innerHTML = items.map(([id, name, ico]) => '<button class="nav-button ' + (page === id ? 'active' : '') + '" data-action="nav" data-page="' + id + '" ' + (page === id ? 'aria-current="page"' : '') + '>' + icon(ico) + '<span>' + esc(name) + '</span></button>').join('');
     $('#account').innerHTML = '<button class="account-button" data-action="account"><span class="avatar">' + icon(isSupplier() ? 'truck' : 'store') + '</span><span>' + esc(view.org.name) + '</span>' + icon('down') + '</button>';
     $('#modebar').innerHTML = mode === 'demo'
       ? '<div class="mode-inner"><div class="mode-copy"><strong>체험 모드</strong><span>예시 일정은 이 브라우저에 저장됩니다.</span></div><div class="mode-actions"><div class="segmented" aria-label="체험 역할"><button data-action="demo-role" data-role="store" class="' + (role === 'store' ? 'active' : '') + '">매장</button><button data-action="demo-role" data-role="supplier" class="' + (role === 'supplier' ? 'active' : '') + '">납품업체</button></div><button class="text-button" data-action="auth">실제 운영</button></div></div>'
@@ -96,7 +96,7 @@
     const sorted = ds.slice().sort((a, b) => a.start - b.start || b.duration - a.duration);
     const groups = []; let current = [], bottom = -1;
     for (const d of sorted) {
-      const top = (d.start - start) * scale, end = top + Math.max(39, d.duration * scale - 4);
+      const top = (d.start - start) * scale, end = top + Math.max(76, d.duration * scale - 4);
       if (current.length && top >= bottom) { groups.push(current); current = []; bottom = -1; }
       current.push({ d, top, end }); bottom = Math.max(bottom, end);
     }
@@ -114,22 +114,24 @@
   function timeline(ds, o, problems) {
     const start = Math.max(0, Math.floor(Math.min(o.open, ...ds.map(d => d.start)) / 30) * 30);
     const end = Math.min(1440, Math.ceil(Math.max(start + 180, ...ds.map(d => d.start + d.duration + 25)) / 30) * 30);
-    const scale = 2.8, height = (end - start) * scale;
+    const scale = 3.6, height = (end - start) * scale;
     let labels = '', lines = '';
     for (let t = start; t <= end; t += 30) {
       const y = (t - start) * scale;
       lines += '<i class="gridline ' + (t % 60 ? 'half' : '') + '" style="top:' + y + 'px"></i>';
       if (t % 60 === 0 || end - start < 210) labels += '<span class="time-label" style="top:' + y + 'px">' + D.time(t) + '</span>';
     }
-    const events = layoutEvents(ds, start, scale).map(x => {
+    const layout = layoutEvents(ds, start, scale), lanes = Math.max(1, ...layout.map(x => x.count));
+    const events = layout.map(x => {
       const d = x.d, width = 100 / x.count, top = x.top;
       return '<button class="event tone-' + tone(d, o) + (problems[d.id] ? ' conflict' : '') + '" data-action="detail" data-id="' + esc(d.id) +
-        '" data-start="' + d.start + '" data-scale="' + scale + '" style="top:' + top + 'px;height:' + (x.end - x.top) + 'px;left:calc(' + (x.lane * width) + '% + 5px);width:calc(' + width + '% - 10px)" aria-label="' +
-        esc(d.item + ' ' + labelTime(d) + ', ' + statusLabel[d.state] + (problems[d.id] ? ', 자원 겹침' : '')) + '">' +
-        '<span class="event-copy"><strong>' + esc(d.item) + '</strong><small>' + esc(labelTime(d)) + ' · ' + esc(d.supplierName) + '</small></span>' +
+        '" data-start="' + d.start + '" data-scale="' + scale + '" style="top:var(--event-top,' + top + 'px);height:var(--event-height,' + (x.end - x.top) + 'px);left:var(--event-left,calc(' + (x.lane * width) + '% + 5px));width:var(--event-width,calc(' + width + '% - 10px))" title="' +
+        esc(d.item + ' · ' + labelTime(d) + ' · ' + d.supplierName) + '" aria-label="' +
+        esc(d.item + ' ' + labelTime(d) + ', ' + d.supplierName + ', ' + statusLabel[d.state] + (problems[d.id] ? ', 자원 겹침' : '')) + '">' +
+        '<span class="event-copy"><strong>' + esc(d.item) + '</strong><small class="event-time">' + esc(labelTime(d)) + '</small><small class="event-supplier">' + esc(d.supplierName) + '</small></span>' +
         (d.locked ? icon('lock') : '<span class="handle" aria-hidden="true"><i></i><i></i><i></i></span>') + '</button>';
     }).join('');
-    return '<div class="timeline-scroll"><div class="timeline" style="height:' + height + 'px"><div class="time-axis">' + labels +
+    return '<div class="timeline-scroll"><div class="timeline" data-lanes="' + lanes + '" style="height:var(--timeline-height,' + height + 'px)"><div class="time-axis">' + labels +
       '</div><div class="plot">' + lines + events + '</div></div></div>';
   }
   function resourceView(ds, o) {
@@ -182,9 +184,9 @@
     const conflicts = ds.filter(d => problems[d.id]), pending = ds.filter(d => d.state === 'pending');
     const plan = !isSupplier() && conflicts.length ? D.plan(ds, o) : null;
     const change = plan?.changes[0], changed = ds.find(d => d.id === change?.id);
-    html += storePicker() + datePanel() + '<div class="workbench"><section class="panel"><div class="panel-head"><div><h2>입고 타임라인</h2><p>일정을 누르거나 끌어서 시간을 조정하세요.</p></div>' +
-      '<div class="segmented view-switch"><button data-action="view-mode" data-mode="time" class="' + (viewMode === 'time' ? 'active' : '') + '">시간</button>' +
-      '<button data-action="view-mode" data-mode="space" class="' + (viewMode === 'space' ? 'active' : '') + '">공간</button></div></div>';
+    html += storePicker() + datePanel() + '<div class="workbench"><section class="panel"><div class="panel-head"><div><h2>' + (viewMode === 'space' ? '자원 배치도' : '입고 타임라인') + '</h2><p>' + (viewMode === 'space' ? '기준 시간을 바꿔 자원 사용량을 확인하세요.' : '일정을 눌러 상세 내용을 확인하세요. <span class="drag-hint">시간표에서는 끌어서 시간을 제안할 수도 있어요.</span>') + '</p></div>' +
+      '<div class="segmented view-switch" aria-label="일정 보기 방식"><button data-action="view-mode" data-mode="time" aria-pressed="' + (viewMode === 'time') + '" class="' + (viewMode === 'time' ? 'active' : '') + '">시간</button>' +
+      '<button data-action="view-mode" data-mode="space" aria-pressed="' + (viewMode === 'space') + '" class="' + (viewMode === 'space' ? 'active' : '') + '">공간</button></div></div>';
     html += viewMode === 'space' ? resourceView(ds, o) : timeline(ds, o, problems);
     html += '</section><aside class="side-stack"><section class="panel side-section"><div class="section-heading">' + icon('alert') + '<h2>일정 점검</h2></div>' +
       '<p class="description">' + ds.length + '건의 입고 일정</p>';
@@ -728,9 +730,10 @@
     }
     const el = e.target.closest('.event');
     if (!el || e.button !== 0) return;
+    if (e.pointerType === 'touch' || getComputedStyle(el).position !== 'absolute') return;
     const d = view.deliveries.find(x => x.id === el.dataset.id);
     if (!d || d.locked || ['delivered', 'cancelled'].includes(d.state)) return;
-    drag = { el, d, y: e.clientY, pointer: e.pointerId, scale: Number(el.dataset.scale), original: el.style.top, moved: false, target: d.start };
+    drag = { el, d, y: e.clientY, pointer: e.pointerId, scale: Number(el.dataset.scale), originalTop: parseFloat(getComputedStyle(el).top), title: el.getAttribute('title'), moved: false, target: d.start };
     el.setPointerCapture(e.pointerId);
   });
   document.addEventListener('pointermove', e => {
@@ -749,13 +752,14 @@
     const o = view.stores.find(x => x.id === drag.d.storeId);
     const lo = Math.max(o.open, drag.d.windowStart), hi = Math.min(o.close, drag.d.windowEnd) - drag.d.duration;
     drag.target = Math.max(lo, Math.min(hi, drag.d.start + Math.round(delta / drag.scale / 5) * 5));
-    drag.el.style.top = parseFloat(drag.original) + (drag.target - drag.d.start) * drag.scale + 'px';
+    drag.el.style.setProperty('--event-top', (parseFloat(drag.originalTop) + (drag.target - drag.d.start) * drag.scale) + 'px');
     drag.el.setAttribute('title', D.time(drag.target) + ' 제안');
   });
   function finishDrag(e, cancelled) {
     if (!drag || drag.pointer !== e.pointerId) return;
     const x = drag; drag = null;
-    x.el.style.top = x.original; x.el.classList.remove('dragging'); x.el.removeAttribute('title');
+    x.el.style.removeProperty('--event-top'); x.el.classList.remove('dragging');
+    if (x.title) x.el.setAttribute('title', x.title); else x.el.removeAttribute('title');
     if (x.moved) {
       lastDrag = Date.now();
       if (!cancelled && x.target !== x.d.start) propose(x.d.id, x.target);
